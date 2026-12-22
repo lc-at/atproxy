@@ -230,10 +230,11 @@ impl Iptables {
     /// app's DNS: the kernel rewrites the destination to atproxy's listener
     /// while `IP_RECVORIGDSTADDR` still reveals which server the app asked.
     ///
-    /// Ordering matters under `--strict`: this rule is inserted at the head of
-    /// nat OUTPUT, so it must be installed *after* [`Self::apply_block_udp`] —
-    /// then it evaluates before the strict UDP DROP and DNS survives while
-    /// everything else stays blocked.
+    /// Ordering under `--strict` is structural, not insertion-dependent: the
+    /// strict UDP DROP lives in the *filter* OUTPUT chain and REDIRECT is a
+    /// nat action, and locally generated packets traverse nat OUTPUT before
+    /// filter OUTPUT. Redirected queries therefore reach the DROP already
+    /// DNATed to loopback and pass its RETURN while every other UDP drops.
     ///
     /// Returns `true` when the rule was installed.
     pub fn apply_redirect_dns(&self, dns_port: u16) -> bool {
