@@ -169,8 +169,9 @@ impl Iptables {
     /// atproxy relays only TCP, so without this a target app can simply send
     /// outbound UDP (DNS, QUIC, raw UDP tunnels) that sails straight around the
     /// inspection proxy — that is the "leak through unproxied UDP connections"
-    /// that `--strict` is meant to close. The rules mirror the TCP layout in
-    /// the nat OUTPUT chain:
+    /// that `--strict` is meant to close. The rules live in the **filter**
+    /// OUTPUT chain (DROP is a filtering action; legacy iptables refuses it in
+    /// nat: "The nat table is not intended for filtering"):
     ///
     /// ```text
     /// RETURN  -p udp --uid-owner UID -d <loopback>        # local chatter ok
@@ -178,16 +179,20 @@ impl Iptables {
     /// DROP    -p udp --uid-owner UID                      # everything else
     /// ```
     ///
+    /// The loopback RETURN doubles as the DNS exemption: the nat OUTPUT
+    /// REDIRECT for DNS runs *before* filter OUTPUT, so redirected queries
+    /// already carry a loopback destination here and pass while every other
+    /// UDP drops. (filter OUTPUT also sees every packet, unlike nat's
+    /// first-packet-only traversal.)
+    ///
     /// Each `-I OUTPUT 1` insert puts its rule *ahead* of the existing head of
     /// the chain, so effective (top-down) evaluation order is the reverse of
     /// insertion order. To end up with loopback-RETURN → proxy-RETURN → DROP
     /// evaluated top-to-bottom, the rules are inserted in reverse order: DROP
     /// first, then the (family-matching) proxy RETURN, then the loopback
     /// RETURN ([`strict_udp_commands`] returns them in that insertion order).
-    /// Uses `-j DROP` in the nat OUTPUT chain, which requires kernel NAT
-    /// support in the first place (matching what the REDIRECT path already
-    /// depends on). Cleanup is automatic: [`cleanup()`](Self::cleanup) removes
-    /// every rule carrying this `--uid-owner`, regardless of protocol.
+    /// Cleanup is automatic: [`cleanup()`](Self::cleanup) removes every rule
+    /// carrying this `--uid-owner`, regardless of table or protocol.
     ///
     /// Returns `true` when the UDP DROP rule (the load-bearing one) was
     /// installed. The RETURN exemptions are best-effort and may individually
@@ -259,44 +264,46 @@ impl Iptables {
         proxy_family_match(self.ipv6, proxy_ip)
     }
 
-    /// Remove all iptables rules matching this UID from the nat OUTPUT chain.
+    /// Remove all iptables rules matching this UID from the nat and filter
+    /// OUTPUT chains.
     pub fn cleanup(&self) {
         let cmd = self.cmd_name();
-
-        let Ok(output) = Command::new(cmd)
-            .args(["-t", "nat", "-S", "OUTPUT"])
-            .output()
-        else {
-            return;
-        };
-
-        let rules = String::from_utf8_lossy(&output.stdout);
         let mut removed = 0u32;
 
-        for line in rules.lines() {
-            // Token-level match: `--uid-owner 1000` must not accidentally
-            // match a rule for UID 10000 / 21000 (which the previous
-            // `line.contains(&uid_s)` substring check did).
-            if !rule_matches_uid(line, self.uid) {
+        for table in ["nat", "filter"] {
+            let Ok(output) = Command::new(cmd)
+                .args(["-t", table, "-S", "OUTPUT"])
+                .output()
+            else {
                 continue;
-            }
-            let delete_rule = line.replace("-A ", "-D ");
-            let mut args: Vec<&str> = vec!["-t", "nat"];
-            args.extend(delete_rule.split_whitespace());
-            debug!(command = cmd, args = ?args, "removing iptables rule");
-            let status = Command::new(cmd)
-                .args(&args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                removed += 1;
-            } else {
-                warn!(
-                    command = cmd,
-                    rule = delete_rule.as_str(),
-                    "failed to remove iptables rule"
-                );
+            };
+
+            let rules = String::from_utf8_lossy(&output.stdout);
+            for line in rules.lines() {
+                // Token-level match: `--uid-owner 1000` must not accidentally
+                // match a rule for UID 10000 / 21000 (which the previous
+                // `line.contains(&uid_s)` substring check did).
+                if !rule_matches_uid(line, self.uid) {
+                    continue;
+                }
+                let delete_rule = line.replace("-A ", "-D ");
+                let mut args: Vec<&str> = vec!["-t", table];
+                args.extend(delete_rule.split_whitespace());
+                debug!(command = cmd, args = ?args, "removing iptables rule");
+                let status = Command::new(cmd)
+                    .args(&args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    removed += 1;
+                } else {
+                    warn!(
+                        command = cmd,
+                        rule = delete_rule.as_str(),
+                        "failed to remove iptables rule"
+                    );
+                }
             }
         }
 
@@ -329,24 +336,25 @@ fn proxy_family_match(v6: bool, proxy_ip: &str) -> Option<&str> {
 /// Build the `iptables` argument vectors for the `--strict` outbound UDP
 /// block, in *insertion order* — the order the commands should be issued.
 ///
-/// Because every rule is inserted at the head of the nat OUTPUT chain (`-I
-/// OUTPUT 1`), the *effective* top-to-bottom evaluation order is the reverse of
-/// the insertion order. To make loopback-RETURN → proxy-RETURN → DROP the final
-/// evaluation order (so loopback / proxy / local UDP is never dropped), the
-/// rules are returned in reverse insertion order:
+/// Because every rule is inserted at the head of the filter OUTPUT chain
+/// (`-I OUTPUT 1`), the *effective* top-to-bottom evaluation order is the
+/// reverse of the insertion order. To make loopback-RETURN → proxy-RETURN →
+/// DROP the final evaluation order (so loopback / proxy / local UDP is never
+/// dropped), the rules are returned in reverse insertion order:
 ///
 /// 1. the UDP DROP           (installed first → evaluated last)
 /// 2. the proxy RETURN       (only when `proxy_ip` family-matches `v6`)
 /// 3. the loopback RETURN    (installed last → evaluated first)
 ///
 /// That leaves the DROP as the sole terminal action for any UDP that is not
-/// loopback and not the upstream proxy.
+/// loopback and not the upstream proxy. The filter table (not nat) because
+/// DROP is a filtering action — legacy iptables rejects it in nat outright.
 fn strict_udp_commands(v6: bool, uid: u32, proxy_ip: &str, proxy_port: u16) -> Vec<Vec<String>> {
     let mut out = Vec::with_capacity(3);
 
     let head = vec![
         "-t".to_string(),
-        "nat".to_string(),
+        "filter".to_string(),
         "-I".to_string(),
         "OUTPUT".to_string(),
         "1".to_string(),
@@ -580,8 +588,13 @@ mod tests {
     fn strict_udp_commands_ipv4_drop_inserted_first() {
         let cmds = strict_udp_commands(false, 10188, "1.2.3.4", 8080);
         assert_eq!(cmds.len(), 3);
-        // Index 0 is the DROP (inserted first → evaluated last).
+        // Index 0 is the DROP (inserted first → evaluated last), in filter
+        // (legacy iptables rejects DROP in nat).
         let drop_cmd = join(&cmds[0]);
+        assert!(
+            drop_cmd.starts_with("-t filter -I OUTPUT 1"),
+            "got: {drop_cmd}"
+        );
         assert!(drop_cmd.ends_with("-j DROP"), "got: {drop_cmd}");
         assert!(drop_cmd.contains("-p udp"));
         assert!(drop_cmd.contains("--uid-owner 10188"));

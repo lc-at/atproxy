@@ -435,7 +435,7 @@ root_test!(test_root_e2e_traffic_relay, {
 /// Number of nat OUTPUT rules that are a DROP matching UDP for `uid`.
 fn udp_drop_rule_count(uid: u32) -> u32 {
     let output = Command::new("iptables")
-        .args(["-t", "nat", "-n", "-L", "OUTPUT"])
+        .args(["-t", "filter", "-n", "-L", "OUTPUT"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -800,9 +800,7 @@ root_test!(test_root_random_ports_end_to_end, {
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
-root_test!(test_root_strict_dns_redirect_precedes_drop, {
-    // --strict implies --dns: the DNS REDIRECT must evaluate before the
-    // strict UDP DROP (both are head-inserts) or DNS would be dropped too.
+root_test!(test_root_strict_keeps_dns_alive, {
     let _ap = Proc::spawn(
         &bin(),
         &[
@@ -815,23 +813,47 @@ root_test!(test_root_strict_dns_redirect_precedes_drop, {
     );
     assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
 
-    let rules = Command::new("iptables")
+    // The UDP DROP must live in the filter table — legacy iptables refuses
+    // DROP in nat ("The nat table is not intended for filtering").
+    let filter = Command::new("iptables")
+        .args(["-t", "filter", "-S", "OUTPUT"])
+        .output()
+        .unwrap();
+    let filter = String::from_utf8_lossy(&filter.stdout);
+    assert!(
+        filter.contains("-p udp")
+            && filter.contains("-j DROP")
+            && filter.contains(&UID_TEST.to_string()),
+        "strict UDP DROP should be in filter:\n{filter}"
+    );
+    let nat = Command::new("iptables")
         .args(["-t", "nat", "-S", "OUTPUT"])
         .output()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&rules.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    let redirect = lines
-        .iter()
-        .position(|l| l.contains("--dport 53") && l.contains("REDIRECT"))
-        .expect("DNS REDIRECT rule should exist");
-    let drop_idx = lines
-        .iter()
-        .position(|l| l.contains("-p udp") && l.contains("-j DROP"))
-        .expect("strict UDP DROP rule should exist");
+    let nat = String::from_utf8_lossy(&nat.stdout);
     assert!(
-        redirect < drop_idx,
-        "DNS REDIRECT must evaluate before the UDP DROP:\n{stdout}"
+        nat.contains("--dport 53") && nat.contains("REDIRECT"),
+        "DNS REDIRECT should stay in nat:\n{nat}"
+    );
+
+    // DNS survives the lockdown: REDIRECT (nat) runs before the filter DROP
+    // and redirected queries arrive there as loopback, hitting the RETURN.
+    let mut resp = Vec::new();
+    for _ in 0..20 {
+        resp = run_as(UID_TEST, dns_query_cmd("strict.test", 1))
+            .await
+            .stdout;
+        if resp.len() >= 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(resp.len() >= 12, "DNS must survive --strict: {resp:?}");
+    assert_eq!(resp[3] & 0x0f, 0, "fake answer must be NOERROR");
+    assert_eq!(
+        &resp[resp.len() - 4..resp.len() - 2],
+        &[127, 1],
+        "fake range"
     );
 
     drop(_ap);
