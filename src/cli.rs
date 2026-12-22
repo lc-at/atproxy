@@ -24,7 +24,10 @@ pub struct Cli {
     pub proxy: Option<String>,
 
     /// Listen port for redirected connections.
-    #[arg(short, long, default_value = "5280")]
+    ///
+    /// 0 (the default) picks a random free port and the iptables rules use
+    /// whatever the kernel assigned.
+    #[arg(short, long, default_value = "0")]
     pub port: u16,
 
     /// Verbose per-connection logging (sets log level to debug).
@@ -71,9 +74,14 @@ pub struct Cli {
     /// (TXT, MX, ...) can't be offloaded and are relayed to the app's DNS
     /// server verbatim; every request gets exactly one answer (upstream
     /// timeout yields SERVFAIL). Implied by `--strict` and by `--resolve`.
-    /// The listener uses UDP `--port`.
     #[arg(long)]
     pub dns: bool,
+
+    /// DNS listener port (UDP).
+    ///
+    /// 0 (the default) picks a random free port, independent of `--port`.
+    #[arg(long, default_value = "0")]
+    pub dns_port: u16,
 
     /// Pin DNS answers: `NAME=IP` entries.
     ///

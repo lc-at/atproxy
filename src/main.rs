@@ -141,18 +141,40 @@ async fn main() {
 
     let stats = Arc::new(Stats::new());
 
-    // Bind the DNS listener before touching iptables so a port clash fails
-    // fast and leaves no stale rules behind.
+    // Bind both listeners before touching iptables: random ports
+    // (`--port` / `--dns-port` = 0) are assigned by the kernel and the
+    // REDIRECT rules need the numbers. A port clash then fails fast and
+    // leaves no stale rules behind.
+    //
+    // Dual-stack IPv6 sockets: on Linux these accept both v4 and v6 traffic
+    // (IPV6_V6ONLY=0), so iptables- and ip6tables-redirected connections
+    // arrive on one port. If the kernel refuses dual-stack (uncommon), fall
+    // back to IPv4-only — IPv6 traffic will then simply not be proxied.
+    let listener = match TcpListener::bind(format!("[::]:{}", cli.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(
+                error = %e,
+                port = cli.port,
+                "failed to bind IPv6 dual-stack listener; falling back to IPv4-only"
+            );
+            TcpListener::bind(format!("0.0.0.0:{}", cli.port))
+                .await
+                .expect("bind failed")
+        }
+    };
+    let listen_port = listener.local_addr().expect("listener address").port();
+
     let dns_sock = if dns_enabled {
-        let sock = match tokio::net::UdpSocket::bind(format!("[::]:{}", cli.port)).await {
+        let sock = match tokio::net::UdpSocket::bind(format!("[::]:{}", cli.dns_port)).await {
             Ok(s) => s,
             Err(e) => {
                 warn!(
                     error = %e,
-                    port = cli.port,
+                    port = cli.dns_port,
                     "failed to bind dual-stack DNS socket; falling back to IPv4-only"
                 );
-                tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", cli.port))
+                tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", cli.dns_port))
                     .await
                     .expect("DNS bind failed")
             }
@@ -165,16 +187,19 @@ async fn main() {
     } else {
         None
     };
+    let dns_port = dns_sock
+        .as_ref()
+        .map(|s| s.local_addr().expect("DNS address").port());
 
     for &uid in &uids {
         let ip4 = Iptables { uid, ipv6: false };
-        if !ip4.apply(cli.port, &proxy_ip_str, proxy_port_u16) {
+        if !ip4.apply(listen_port, &proxy_ip_str, proxy_port_u16) {
             error!(uid, "failed to apply iptables rules for UID");
             std::process::exit(1);
         }
         if cli.ipv6 {
             let ip6 = Iptables { uid, ipv6: true };
-            if !ip6.apply(cli.port, &proxy_ip_str, proxy_port_u16) {
+            if !ip6.apply(listen_port, &proxy_ip_str, proxy_port_u16) {
                 warn!(
                     uid,
                     "IPv6 rules not applied, \
@@ -200,41 +225,20 @@ async fn main() {
         // --dns / --resolve: intercept the app's DNS. Installed after the
         // --strict DROP on purpose — both are head-inserts, so this way the
         // REDIRECT evaluates first and DNS survives the UDP lockdown.
-        if dns_enabled {
-            if !ip4.apply_redirect_dns(cli.port) {
+        if let Some(dns_port) = dns_port {
+            if !ip4.apply_redirect_dns(dns_port) {
                 error!(uid, "failed to install DNS interception rule for UID");
                 std::process::exit(1);
             }
             if cli.ipv6 {
                 let ip6 = Iptables { uid, ipv6: true };
-                ip6.apply_redirect_dns(cli.port);
+                ip6.apply_redirect_dns(dns_port);
             }
         }
     }
 
     let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("sigint handler");
-
-    // Bind a dual-stack IPv6 socket. On Linux this accepts both v4 and v6
-    // connections by default (IPV6_V6ONLY=0), which is exactly what we need:
-    // iptables-redirected v4 traffic and ip6tables-redirected v6 traffic
-    // both arrive on the same port.
-    //
-    // If the kernel refuses dual-stack (uncommon), fall back to IPv4-only —
-    // IPv6 traffic will then simply not be proxied.
-    let listener = match TcpListener::bind(format!("[::]:{}", cli.port)).await {
-        Ok(l) => l,
-        Err(e) => {
-            warn!(
-                error = %e,
-                port = cli.port,
-                "failed to bind IPv6 dual-stack listener; falling back to IPv4-only"
-            );
-            TcpListener::bind(format!("0.0.0.0:{}", cli.port))
-                .await
-                .expect("bind failed")
-        }
-    };
 
     if let Some(sock) = dns_sock {
         let overrides = Arc::clone(&overrides);
@@ -248,7 +252,7 @@ async fn main() {
     }
 
     info!(
-        listen_port = cli.port,
+        listen_port,
         uids = ?uids,
         proxy_host = proxy_host.as_str(),
         proxy_ip = proxy_ip_str.as_str(),
@@ -256,6 +260,7 @@ async fn main() {
         excluded = excludes.len(),
         strict = cli.strict,
         dns = dns_enabled,
+        dns_port = dns_port.unwrap_or(0),
         dns_overrides = overrides.len(),
         "listening for redirected connections"
     );

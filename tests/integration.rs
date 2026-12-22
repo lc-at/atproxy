@@ -43,6 +43,10 @@ fn test_cli_help() {
         stdout.contains("--resolve"),
         "help should document --resolve, got: {stdout}"
     );
+    assert!(
+        stdout.contains("--dns-port"),
+        "help should document --dns-port, got: {stdout}"
+    );
 }
 
 #[test]
@@ -475,8 +479,13 @@ root_test!(test_root_strict_installs_and_removes_udp_drop, {
 });
 
 /// Shell command that sends a DNS query for `name` (ID 0x1234, given qtype)
-/// to the intercepted resolver and prints the raw response bytes.
+/// to the intercepted resolver at 127.0.0.1:53 and prints the raw response.
 fn dns_query_cmd(name: &str, qtype: u16) -> String {
+    dns_query_cmd_to("127.0.0.1 53", name, qtype)
+}
+
+/// Like [`dns_query_cmd`] but aimed at `addr` (`"host port"` for nc).
+fn dns_query_cmd_to(addr: &str, name: &str, qtype: u16) -> String {
     let mut q = vec![
         0x12u8, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -489,7 +498,14 @@ fn dns_query_cmd(name: &str, qtype: u16) -> String {
     q.push(0);
     q.push(1);
     let octal: String = q.iter().map(|b| format!("\\{b:03o}")).collect();
-    format!("printf '{octal}' | nc -u -w2 127.0.0.1 53")
+    format!("printf '{octal}' | nc -u -w2 {addr}")
+}
+
+/// `run_as_uid` on the blocking pool so tokio can keep serving mocks.
+async fn run_as(uid: u32, cmd: String) -> std::process::Output {
+    tokio::task::spawn_blocking(move || run_as_uid(uid, &cmd))
+        .await
+        .unwrap()
 }
 
 /// Fake upstream DNS on 127.0.0.1:53 answering NXDOMAIN for every query.
@@ -667,6 +683,114 @@ root_test!(test_root_connect_uses_hostname_for_faked_names, {
     assert_eq!(
         seen.lock().unwrap().clone(),
         vec!["fake.test:19999".to_string()],
+        "CONNECT must carry the hostname"
+    );
+
+    drop(_ap);
+    echo_h.abort();
+    proxy_h.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+});
+
+root_test!(test_root_dns_port_selection, {
+    // --dns-port pins the interceptor: probe it directly (no REDIRECT
+    // needed — a fake-IP A answer needs no original destination).
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "--dns",
+            "--dns-port",
+            "15353",
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let resp = run_as(
+        UID_TEST,
+        dns_query_cmd_to("127.0.0.1 15353", "port.test", 1),
+    )
+    .await
+    .stdout;
+    assert!(resp.len() >= 12, "no answer on --dns-port 15353: {resp:?}");
+    assert_eq!(
+        &resp[resp.len() - 4..resp.len() - 2],
+        &[127, 1],
+        "fake range"
+    );
+
+    // And the iptables rule must point at the same port.
+    let rules = Command::new("iptables")
+        .args(["-t", "nat", "-S", "OUTPUT"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&rules.stdout);
+    assert!(
+        stdout.contains("--dport 53") && stdout.contains("--to-ports 15353"),
+        "DNS rule must target the selected port:\n{stdout}"
+    );
+
+    drop(_ap);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+});
+
+root_test!(test_root_random_ports_end_to_end, {
+    let (_, echo_h) = echo_server(19999).await;
+    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
+
+    // No -p / --dns-port: both listeners get random kernel-assigned ports,
+    // and the REDIRECT rules must follow them.
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "--dns",
+        ],
+    );
+
+    // DNS over the random interceptor port, via REDIRECT.
+    let mut resp = Vec::new();
+    for _ in 0..20 {
+        resp = run_as(UID_TEST, dns_query_cmd("rand.test", 1)).await.stdout;
+        if resp.len() >= 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(resp.len() >= 12, "DNS never answered: {resp:?}");
+    assert_eq!(
+        &resp[resp.len() - 4..resp.len() - 2],
+        &[127, 1],
+        "fake range"
+    );
+    let fake = format!(
+        "{}.{}.{}.{}",
+        resp[resp.len() - 4],
+        resp[resp.len() - 3],
+        resp[resp.len() - 2],
+        resp[resp.len() - 1]
+    );
+
+    // TCP over the random redirect port.
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        out = run_as(UID_TEST, format!("echo HELLO | nc -w2 {fake} 19999"))
+            .await
+            .stdout;
+        if String::from_utf8_lossy(&out).contains("HELLO") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        String::from_utf8_lossy(&out).contains("HELLO"),
+        "TCP relay over random port failed: {out:?}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec!["rand.test:19999".to_string()],
         "CONNECT must carry the hostname"
     );
 
