@@ -52,8 +52,7 @@ fn parse_uid_from_output(package: &str, stdout: &str) -> Option<u32> {
         if pkg_name != package {
             continue;
         }
-        if let Some(uid_part) = rest[space + 1..].strip_prefix("uid:")
-        {
+        if let Some(uid_part) = rest[space + 1..].strip_prefix("uid:") {
             // Android may return multiple comma-separated UIDs
             // (e.g. "uid:10302,1010302" for real UID + isolated process UID).
             // Take the first one as the primary UID.

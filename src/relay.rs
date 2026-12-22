@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::dns::NameMap;
 use crate::exclude::ExcludeList;
 use crate::stats::Stats;
 
@@ -123,17 +124,15 @@ fn parse_status_code(header: &str) -> Option<u16> {
 
 /// Perform the HTTP CONNECT handshake with the upstream proxy.
 ///
-/// The CONNECT request line is built from `target`: IPv6 literals are emitted
-/// in bracketed form (`[2001:db8::1]:443`) so the proxy can parse the port.
+/// The CONNECT request line uses `authority` verbatim: either `host:port`
+/// (the app's DNS name — so the *proxy* resolves it) or a bracketed IPv6
+/// literal (`[2001:db8::1]:443`).
 ///
 /// Bounded by [`CONNECT_HANDSHAKE_TIMEOUT`]: if the proxy accepts the TCP
 /// connection but does not send a complete response within 15s, the handshake
 /// is aborted so the relay task doesn't hang indefinitely.
-async fn connect_handshake(proxy: &mut TcpStream, target: SocketAddr) -> io::Result<Vec<u8>> {
-    let host_port = format_target_for_connect(target);
-    let req = format!(
-        "CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n\r\n",
-    );
+async fn connect_handshake(proxy: &mut TcpStream, authority: &str) -> io::Result<Vec<u8>> {
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     proxy.write_all(req.as_bytes()).await?;
 
     let mut buf = vec![0u8; CONNECT_RESPONSE_MAX];
@@ -163,7 +162,7 @@ async fn connect_handshake(proxy: &mut TcpStream, target: SocketAddr) -> io::Res
                 let code = parse_status_code(header).unwrap_or(0);
                 if code != 200 {
                     warn!(
-                        target = %host_port,
+                        authority = %authority,
                         status_code = code,
                         response = header.lines().next().unwrap_or(""),
                         "proxy rejected CONNECT"
@@ -201,6 +200,16 @@ fn format_target_for_connect(addr: SocketAddr) -> String {
     }
 }
 
+/// CONNECT authority for a redirected destination: the app's DNS name when
+/// atproxy answered the lookup (so the upstream proxy resolves it — DNS is
+/// offloaded), else the IP literal.
+fn connect_authority(orig_dst: SocketAddr, names: &NameMap) -> String {
+    match names.name_for(orig_dst.ip()) {
+        Some(name) => format!("{name}:{}", orig_dst.port()),
+        None => format_target_for_connect(orig_dst),
+    }
+}
+
 /// Handle a single client connection: recover original destination, then
 /// either relay directly (if excluded) or establish a CONNECT tunnel.
 pub async fn handle(
@@ -208,9 +217,12 @@ pub async fn handle(
     proxy_addr: SocketAddr,
     stats: Arc<Stats>,
     excludes: Arc<ExcludeList>,
+    names: Arc<NameMap>,
 ) {
     stats.conn_open();
-    let ok = relay_inner(client, proxy_addr, &stats, &excludes).await.is_ok();
+    let ok = relay_inner(client, proxy_addr, &stats, &excludes, &names)
+        .await
+        .is_ok();
     stats.conn_close(ok);
 }
 
@@ -219,11 +231,17 @@ async fn relay_inner(
     proxy_addr: SocketAddr,
     stats: &Stats,
     excludes: &ExcludeList,
+    names: &NameMap,
 ) -> io::Result<()> {
     let orig_dst = get_original_dst(&client)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SO_ORIGINAL_DST failed"))?;
 
-    if excludes.contains(orig_dst.ip()) {
+    // Names atproxy answered in DNS always go to the proxy as CONNECT
+    // name:port — that is the whole point — even when the (fake) IP falls in
+    // an --exclude range (e.g. loopback).
+    let named = names.name_for(orig_dst.ip()).is_some();
+
+    if !named && excludes.contains(orig_dst.ip()) {
         debug!(
             ip = %orig_dst.ip(),
             port = orig_dst.port(),
@@ -238,15 +256,12 @@ async fn relay_inner(
         "original destination recovered"
     );
 
-    relay_via_proxy(client, proxy_addr, orig_dst, stats).await
+    let authority = connect_authority(orig_dst, names);
+    relay_via_proxy(client, proxy_addr, orig_dst, &authority, stats).await
 }
 
 /// Relay directly to the destination, bypassing the upstream proxy.
-async fn relay_direct(
-    client: TcpStream,
-    target: SocketAddr,
-    stats: &Stats,
-) -> io::Result<()> {
+async fn relay_direct(client: TcpStream, target: SocketAddr, stats: &Stats) -> io::Result<()> {
     client.set_nodelay(true)?;
     set_keepalive(&client);
 
@@ -270,6 +285,7 @@ async fn relay_via_proxy(
     mut client: TcpStream,
     proxy_addr: SocketAddr,
     orig_dst: SocketAddr,
+    authority: &str,
     stats: &Stats,
 ) -> io::Result<()> {
     client.set_nodelay(true)?;
@@ -281,11 +297,12 @@ async fn relay_via_proxy(
     proxy.set_nodelay(true)?;
     set_keepalive(&proxy);
 
-    let early_data = connect_handshake(&mut proxy, orig_dst).await?;
+    let early_data = connect_handshake(&mut proxy, authority).await?;
 
     info!(
         ip = %orig_dst.ip(),
         port = orig_dst.port(),
+        authority,
         "tunnel established"
     );
 
@@ -299,11 +316,7 @@ async fn relay_via_proxy(
 }
 
 /// Bidirectional copy between two streams; updates byte counters on success.
-async fn copy_both(
-    a: TcpStream,
-    b: TcpStream,
-    stats: &Stats,
-) -> io::Result<()> {
+async fn copy_both(a: TcpStream, b: TcpStream, stats: &Stats) -> io::Result<()> {
     let (mut ar, mut aw) = io::split(a);
     let (mut br, mut bw) = io::split(b);
 
@@ -378,10 +391,7 @@ mod tests {
 
     #[test]
     fn test_parse_host_port_bracketed_ipv6() {
-        assert_eq!(
-            parse_host_port("[::1]:8080"),
-            Some(("[::1]".into(), 8080))
-        );
+        assert_eq!(parse_host_port("[::1]:8080"), Some(("[::1]".into(), 8080)));
     }
 
     // ---------- format_target_for_connect ----------
@@ -444,10 +454,7 @@ mod tests {
             parse_status_code("HTTP/1.1 407 Proxy Authentication Required\r\n"),
             Some(407)
         );
-        assert_eq!(
-            parse_status_code("HTTP/1.1 502 Bad Gateway\r\n"),
-            Some(502)
-        );
+        assert_eq!(parse_status_code("HTTP/1.1 502 Bad Gateway\r\n"), Some(502));
         assert_eq!(parse_status_code("HTTP/1.1 503\r\n"), Some(503));
     }
 
@@ -465,5 +472,24 @@ mod tests {
         // mentions " 200 " in a header field but is not a 200 response.
         let header = "HTTP/1.1 418 I'm a teapot\r\nX-Note: see RFC 200 too\r\n\r\n";
         assert_eq!(parse_status_code(header), Some(418));
+    }
+
+    // ---------- connect_authority ----------
+
+    #[test]
+    fn connect_authority_uses_name_for_faked_destinations() {
+        let names = NameMap::new();
+        let fake = names.fake_for("proxy-side.test");
+        let dst = SocketAddr::new(fake, 443);
+        assert_eq!(connect_authority(dst, &names), "proxy-side.test:443");
+    }
+
+    #[test]
+    fn connect_authority_falls_back_to_ip_literals() {
+        let names = NameMap::new();
+        let v4: SocketAddr = "1.2.3.4:8443".parse().unwrap();
+        assert_eq!(connect_authority(v4, &names), "1.2.3.4:8443");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(connect_authority(v6, &names), "[2001:db8::1]:443");
     }
 }

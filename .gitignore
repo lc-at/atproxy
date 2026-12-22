@@ -5,3 +5,7 @@ helpers
 *.a
 target/
 .hermes/
+# Local offline build scaffolding (writable CARGO_HOME used under a read-only
+# shared registry). Not part of the project.
+.cargohome/
+.registry/

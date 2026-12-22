@@ -2,6 +2,8 @@
 mod common;
 
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -29,6 +31,48 @@ fn test_cli_help() {
         stdout.contains("--exclude"),
         "help should document --exclude, got: {stdout}"
     );
+    assert!(
+        stdout.contains("--strict"),
+        "help should document --strict, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("--dns"),
+        "help should document --dns, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("--resolve"),
+        "help should document --resolve, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_cli_resolve_bad_entry() {
+    let output = Command::new(bin())
+        .args(["10188", "127.0.0.1:8080", "--resolve", "garbage"])
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "bad --resolve must fail fast");
+    assert!(combined.contains("--resolve"), "got: {combined}");
+}
+
+#[test]
+fn test_cli_resolve_bad_ip() {
+    let output = Command::new(bin())
+        .args(["10188", "127.0.0.1:8080", "--resolve", "a.test=garbage"])
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "bad --resolve IP must fail fast");
+    assert!(combined.contains("--resolve"), "got: {combined}");
 }
 
 #[test]
@@ -384,6 +428,292 @@ root_test!(test_root_e2e_traffic_relay, {
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
+/// Number of nat OUTPUT rules that are a DROP matching UDP for `uid`.
+fn udp_drop_rule_count(uid: u32) -> u32 {
+    let output = Command::new("iptables")
+        .args(["-t", "nat", "-n", "-L", "OUTPUT"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter(|l| l.contains("udp") && l.contains("DROP") && l.contains(&uid.to_string()))
+        .count() as u32
+}
+
+root_test!(test_root_strict_installs_and_removes_udp_drop, {
+    assert_eq!(
+        udp_drop_rule_count(UID_TEST),
+        0,
+        "precondition: no drop rule"
+    );
+
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
+            "--strict",
+        ],
+    );
+    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
+
+    assert!(
+        udp_drop_rule_count(UID_TEST) >= 1,
+        "--strict should add a UDP DROP rule"
+    );
+
+    drop(_ap);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        udp_drop_rule_count(UID_TEST),
+        0,
+        "--strict UDP DROP rule should be removed on exit"
+    );
+});
+
+/// Shell command that sends a DNS query for `name` (ID 0x1234, given qtype)
+/// to the intercepted resolver and prints the raw response bytes.
+fn dns_query_cmd(name: &str, qtype: u16) -> String {
+    let mut q = vec![
+        0x12u8, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.push(0);
+    q.push(1);
+    let octal: String = q.iter().map(|b| format!("\\{b:03o}")).collect();
+    format!("printf '{octal}' | nc -u -w2 127.0.0.1 53")
+}
+
+/// Fake upstream DNS on 127.0.0.1:53 answering NXDOMAIN for every query.
+/// Returns the query counter so tests can assert what was forwarded.
+async fn fake_nxdomain_dns() -> (Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:53")
+        .await
+        .expect("bind 127.0.0.1:53");
+    let counter = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&counter);
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            c.fetch_add(1, Ordering::SeqCst);
+            let mut resp = buf[..n].to_vec();
+            if resp.len() >= 4 {
+                resp[2] = 0x81; // QR
+                resp[3] = 0x83; // NXDOMAIN
+            }
+            let _ = sock.send_to(&resp, from).await;
+        }
+    });
+    (counter, handle)
+}
+
+/// CONNECT proxy mock: records each CONNECT authority and relays the tunnel
+/// to a fixed echo port — stand-in for "the proxy resolves the name".
+async fn recording_proxy(
+    port: u16,
+    echo_port: u16,
+) -> (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0usize;
+                loop {
+                    match client.read(&mut buf[total..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => total += n,
+                    }
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..total]).to_string();
+                if let Some(target) = head.split_whitespace().nth(1) {
+                    s.lock().unwrap().push(target.to_string());
+                }
+                let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", echo_port)).await
+                else {
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (seen, handle)
+}
+
+root_test!(test_root_dns_offload_and_txt_relay, {
+    let (upstream_queries, fake_h) = fake_nxdomain_dns().await;
+
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
+            "--dns",
+            "--resolve",
+            "over.test=10.1.2.3",
+        ],
+    );
+    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
+
+    // --resolve pins a real IP, answered without touching upstream.
+    let resp = run_as_uid(UID_TEST, &dns_query_cmd("over.test", 1)).stdout;
+    assert!(resp.len() >= 12, "short override response: {resp:?}");
+    assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
+    assert_eq!(resp[3] & 0x0f, 0, "override must answer NOERROR");
+    assert_eq!(
+        u16::from_be_bytes([resp[6], resp[7]]),
+        1,
+        "override must answer with one record"
+    );
+    assert_eq!(&resp[resp.len() - 4..], &[10, 1, 2, 3], "A record payload");
+
+    // Everything else gets a fake IP (127.1.0.0/16): no resolution on-device.
+    let resp = run_as_uid(UID_TEST, &dns_query_cmd("fake.test", 1)).stdout;
+    assert!(resp.len() >= 12, "short fake-IP response: {resp:?}");
+    assert_eq!(resp[3] & 0x0f, 0, "fake answer must be NOERROR");
+    assert_eq!(
+        &resp[resp.len() - 4..resp.len() - 2],
+        &[127, 1],
+        "fake range"
+    );
+    assert_eq!(
+        upstream_queries.load(Ordering::SeqCst),
+        0,
+        "A lookups must never hit the upstream DNS"
+    );
+
+    // Non-address qtypes can't be offloaded: TXT relays to the app's DNS
+    // server and NXDOMAIN comes back verbatim.
+    let resp = run_as_uid(UID_TEST, &dns_query_cmd("nx.test", 16)).stdout;
+    assert!(resp.len() >= 12, "short relayed response: {resp:?}");
+    assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
+    assert_eq!(resp[3] & 0x0f, 3, "NXDOMAIN must be relayed, not swallowed");
+    assert_eq!(
+        upstream_queries.load(Ordering::SeqCst),
+        1,
+        "only the TXT query may reach the upstream"
+    );
+
+    drop(_ap);
+    fake_h.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+});
+
+root_test!(test_root_connect_uses_hostname_for_faked_names, {
+    let (_, echo_h) = echo_server(19999).await;
+    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
+
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
+            "--dns",
+        ],
+    );
+    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
+
+    // A name the device cannot resolve yields a fake IP...
+    let resp = run_as_uid(UID_TEST, &dns_query_cmd("fake.test", 1)).stdout;
+    assert!(resp.len() >= 16, "short fake-IP response: {resp:?}");
+    let fake = format!(
+        "{}.{}.{}.{}",
+        resp[resp.len() - 4],
+        resp[resp.len() - 3],
+        resp[resp.len() - 2],
+        resp[resp.len() - 1]
+    );
+
+    // ...and the connection to it becomes CONNECT fake.test:19999 — the
+    // proxy resolves the name, atproxy never did.
+    let out = run_as_uid(UID_TEST, &format!("echo HELLO | nc -w3 {fake} 19999")).stdout;
+    assert!(
+        String::from_utf8_lossy(&out).contains("HELLO"),
+        "tunnel through proxy must carry the payload, got: {out:?}"
+    );
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec!["fake.test:19999".to_string()],
+        "CONNECT must carry the hostname"
+    );
+
+    drop(_ap);
+    echo_h.abort();
+    proxy_h.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+});
+
+root_test!(test_root_strict_dns_redirect_precedes_drop, {
+    // --strict implies --dns: the DNS REDIRECT must evaluate before the
+    // strict UDP DROP (both are head-inserts) or DNS would be dropped too.
+    let _ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
+            "--strict",
+        ],
+    );
+    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
+
+    let rules = Command::new("iptables")
+        .args(["-t", "nat", "-S", "OUTPUT"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&rules.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let redirect = lines
+        .iter()
+        .position(|l| l.contains("--dport 53") && l.contains("REDIRECT"))
+        .expect("DNS REDIRECT rule should exist");
+    let drop_idx = lines
+        .iter()
+        .position(|l| l.contains("-p udp") && l.contains("-j DROP"))
+        .expect("strict UDP DROP rule should exist");
+    assert!(
+        redirect < drop_idx,
+        "DNS REDIRECT must evaluate before the UDP DROP:\n{stdout}"
+    );
+
+    drop(_ap);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+});
+
 root_test!(test_root_sigterm_graceful_shutdown, {
     let (_, echo_h) = echo_server(19999).await;
     let (_, proxy_h) = connect_proxy(PROXY_PORT).await;
@@ -506,10 +836,7 @@ fn test_cli_exclude_repeated_flag() {
 #[test]
 fn test_cli_proxy_bracketed_ipv6_accepted_until_root() {
     let output = Command::new(bin())
-        .args([
-            &UID_TEST.to_string(),
-            &format!("[::1]:{PROXY_PORT}"),
-        ])
+        .args([&UID_TEST.to_string(), &format!("[::1]:{PROXY_PORT}")])
         .output()
         .unwrap();
     let combined = format!(
@@ -533,10 +860,7 @@ fn test_cli_proxy_bracketed_ipv6_accepted_until_root() {
 #[test]
 fn test_cli_proxy_hostname_rejected() {
     let output = Command::new(bin())
-        .args([
-            &UID_TEST.to_string(),
-            "proxy.example.com:8080",
-        ])
+        .args([&UID_TEST.to_string(), "proxy.example.com:8080"])
         .output()
         .unwrap();
     // tracing_subscriber writes to stdout by default.
@@ -557,10 +881,7 @@ fn test_cli_proxy_hostname_rejected() {
 #[test]
 fn test_cli_proxy_plain_ipv4_accepted_until_root() {
     let output = Command::new(bin())
-        .args([
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-        ])
+        .args([&UID_TEST.to_string(), &format!("127.0.0.1:{PROXY_PORT}")])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

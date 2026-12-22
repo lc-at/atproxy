@@ -9,6 +9,7 @@
 //! are relayed directly.
 
 mod cli;
+mod dns;
 mod exclude;
 mod iptables;
 mod relay;
@@ -91,6 +92,19 @@ async fn main() {
         }
     };
 
+    // Parse --resolve early so a bad entry fails fast. Any override (or
+    // --dns / --strict) turns on DNS interception.
+    let overrides = match dns::Overrides::from_strs(cli.resolve.iter().map(String::as_str)) {
+        Ok(o) => Arc::new(o),
+        Err(e) => {
+            error!(error = %e, "invalid --resolve entry");
+            std::process::exit(1);
+        }
+    };
+    let dns_enabled = cli.dns || cli.strict || !overrides.is_empty();
+    // Fake-IP name map shared by the DNS interceptor and the TCP relay.
+    let names = Arc::new(dns::NameMap::new());
+
     // Proxy address must be an IPv4 or IPv6 literal. DNS hostnames are not
     // accepted — on Android+musl the system resolver is unreliable (often
     // only consults /etc/hosts) and silently resolving to a stale/wrong IP
@@ -99,7 +113,11 @@ async fn main() {
     //
     // parse_host_port strips the brackets from `[::1]:8080` so we can parse
     // the host as a plain IpAddr.
-    let proxy_ip: std::net::IpAddr = match proxy_host.trim_start_matches('[').trim_end_matches(']').parse() {
+    let proxy_ip: std::net::IpAddr = match proxy_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+    {
         Ok(ip) => ip,
         Err(_) => {
             error!(
@@ -123,6 +141,31 @@ async fn main() {
 
     let stats = Arc::new(Stats::new());
 
+    // Bind the DNS listener before touching iptables so a port clash fails
+    // fast and leaves no stale rules behind.
+    let dns_sock = if dns_enabled {
+        let sock = match tokio::net::UdpSocket::bind(format!("[::]:{}", cli.port)).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    port = cli.port,
+                    "failed to bind dual-stack DNS socket; falling back to IPv4-only"
+                );
+                tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", cli.port))
+                    .await
+                    .expect("DNS bind failed")
+            }
+        };
+        if let Err(e) = dns::prepare(&sock) {
+            error!(error = %e, "failed to enable DNS original-destination recovery");
+            std::process::exit(1);
+        }
+        Some(sock)
+    } else {
+        None
+    };
+
     for &uid in &uids {
         let ip4 = Iptables { uid, ipv6: false };
         if !ip4.apply(cli.port, &proxy_ip_str, proxy_port_u16) {
@@ -138,6 +181,33 @@ async fn main() {
                      kernel may lack CONFIG_IP6_NF_NAT. \
                      Only IPv4 traffic will be proxied for this UID."
                 );
+            }
+        }
+        // --strict: also shut the UDP bypass hole so nothing can leak around
+        // the (TCP-only) proxy. Installed per-the-families that have rules.
+        if cli.strict {
+            if !ip4.apply_block_udp(&proxy_ip_str, proxy_port_u16) {
+                // User explicitly asked for no unproxied UDP: fail closed
+                // instead of running with the leak open.
+                error!(uid, "failed to install --strict UDP block for UID");
+                std::process::exit(1);
+            }
+            if cli.ipv6 {
+                let ip6 = Iptables { uid, ipv6: true };
+                ip6.apply_block_udp(&proxy_ip_str, proxy_port_u16);
+            }
+        }
+        // --dns / --resolve: intercept the app's DNS. Installed after the
+        // --strict DROP on purpose — both are head-inserts, so this way the
+        // REDIRECT evaluates first and DNS survives the UDP lockdown.
+        if dns_enabled {
+            if !ip4.apply_redirect_dns(cli.port) {
+                error!(uid, "failed to install DNS interception rule for UID");
+                std::process::exit(1);
+            }
+            if cli.ipv6 {
+                let ip6 = Iptables { uid, ipv6: true };
+                ip6.apply_redirect_dns(cli.port);
             }
         }
     }
@@ -166,6 +236,17 @@ async fn main() {
         }
     };
 
+    if let Some(sock) = dns_sock {
+        let overrides = Arc::clone(&overrides);
+        let names = Arc::clone(&names);
+        tokio::spawn(async move {
+            if let Err(e) = dns::serve(sock, overrides, names).await {
+                error!(error = %e, "DNS interceptor stopped");
+                std::process::exit(1);
+            }
+        });
+    }
+
     info!(
         listen_port = cli.port,
         uids = ?uids,
@@ -173,6 +254,9 @@ async fn main() {
         proxy_ip = proxy_ip_str.as_str(),
         proxy_port = proxy_port_u16,
         excluded = excludes.len(),
+        strict = cli.strict,
+        dns = dns_enabled,
+        dns_overrides = overrides.len(),
         "listening for redirected connections"
     );
 
@@ -186,7 +270,8 @@ async fn main() {
                         let stats = stats.clone();
                         let excludes = excludes.clone();
                         let proxy = proxy_addr_v4;
-                        tokio::spawn(relay::handle(client, proxy, stats, excludes));
+                        let names = Arc::clone(&names);
+                        tokio::spawn(relay::handle(client, proxy, stats, excludes, names));
                     }
                     Err(e) => {
                         error!(error = %e, "accept error");

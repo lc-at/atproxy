@@ -47,4 +47,42 @@ pub struct Cli {
     /// Examples: `--exclude 10.0.0.0/8`, `--exclude 1.1.1.1,8.8.8.8`.
     #[arg(long, value_name = "IP[/MASK]", value_delimiter = ',')]
     pub exclude: Vec<String>,
+
+    /// Block traffic that would leak around the inspection proxy via UDP.
+    ///
+    /// atproxy only relays TCP; non-TCP (notably UDP/QUIC/DNS) from the target
+    /// UID is otherwise sent out untouched, which lets an app bypass or tunnel
+    /// around inspection. With this flag atproxy installs drop rules matching
+    /// every UDP packet leaving the target UID except loopback and the direct
+    /// path to the upstream proxy address, so no UDP can escape unproxied.
+    /// Implies `--dns`, so the app's DNS keeps working while UDP is locked
+    /// down.
+    #[arg(long)]
+    pub strict: bool,
+
+    /// Intercept DNS (UDP 53) queries from the target UID and offload
+    /// resolution to the upstream proxy.
+    ///
+    /// A/AAAA lookups are answered with synthetic fake IPs (127.1.0.0/16);
+    /// the TCP relay then opens `CONNECT name:port`, so the *proxy* resolves
+    /// the name in its own DNS view — NXDOMAIN on the device can no longer
+    /// kill a request before it is sent. `--resolve` pins a name to a real IP
+    /// instead (its connections go straight to that IP). Non-address qtypes
+    /// (TXT, MX, ...) can't be offloaded and are relayed to the app's DNS
+    /// server verbatim; every request gets exactly one answer (upstream
+    /// timeout yields SERVFAIL). Implied by `--strict` and by `--resolve`.
+    /// The listener uses UDP `--port`.
+    #[arg(long)]
+    pub dns: bool,
+
+    /// Pin DNS answers: `NAME=IP` entries.
+    ///
+    /// NAME's queries are answered with IP without touching the network, and
+    /// connections to NAME go straight to IP (no proxy-side resolution) —
+    /// useful to force one name to a fixed host, e.g. a local mock. `NAME` is
+    /// matched case-insensitively; an IPv4 target answers A queries, an IPv6
+    /// target AAAA. May be given multiple times and/or as a comma-separated
+    /// list.
+    #[arg(long, value_name = "NAME=IP", value_delimiter = ',')]
+    pub resolve: Vec<String>,
 }

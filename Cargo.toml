@@ -6,7 +6,7 @@ description = "Per-app transparent TCP proxy for Android to an upstream HTTP pro
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "net", "macros", "signal", "io-util", "time"] }
-nix = { version = "0.30", features = ["net", "socket", "signal", "user"] }
+nix = { version = "0.30", features = ["net", "socket", "signal", "user", "uio"] }
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

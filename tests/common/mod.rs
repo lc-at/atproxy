@@ -71,7 +71,11 @@ pub async fn connect_proxy(port: u16) -> (SocketAddr, JoinHandle<()>) {
 /// is parsed — so the caller can assert whether the proxy was contacted.
 pub async fn connect_proxy_counted(
     port: u16,
-) -> (SocketAddr, Arc<std::sync::atomic::AtomicU32>, JoinHandle<()>) {
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicU32>,
+    JoinHandle<()>,
+) {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -80,9 +84,9 @@ pub async fn connect_proxy_counted(
         loop {
             if let Ok((client, _)) = listener.accept().await {
                 let c = counter_for_task.clone();
-                tokio::spawn(async move {
-                    if let Err(_e) = proxy_session_counted(client, c).await {}
-                });
+                tokio::spawn(
+                    async move { if let Err(_e) = proxy_session_counted(client, c).await {} },
+                );
             }
         }
     });
