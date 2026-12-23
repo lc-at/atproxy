@@ -46,7 +46,8 @@ Features and limitations
 Testing
   cargo test --locked --all-targets -- --test-threads=1
   Root integration tests (iptables, relay e2e) need root/capabilities and
-  skip otherwise. The Docker harness runs them all:
+  skip otherwise. CI's root-e2e job runs them with sudo on an ephemeral
+  Ubuntu runner. The Docker harness also runs them all:
     docker build -t atproxy-tests .
     docker run --rm --cap-add=NET_ADMIN atproxy-tests
 

@@ -37,6 +37,39 @@ jobs:
       - name: Show version
         run: ./target/release/atproxy --version
 
+  root-e2e:
+    name: Root e2e (iptables + SO_ORIGINAL_DST)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install root-test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq iptables iproute2 netcat-openbsd
+
+      - name: Build integration tests
+        run: cargo test --locked --test integration --no-run
+
+      - name: Run root e2e tests
+        shell: bash
+        run: |
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'integration-*' ! -name '*.d' | head -n1)
+          test -n "$bin"
+          # Run only the root-only tests as root on this disposable runner; the
+          # non-root test job covers the rest.
+          sudo env "PATH=$PATH:/usr/sbin:/sbin" "$bin" --test-threads=1 --nocapture test_root_ 2>&1 | tee root-e2e.log
+          if grep -q '^skipping:' root-e2e.log; then
+            echo "root e2e tests were skipped instead of running:" >&2
+            grep -n '^skipping:' root-e2e.log >&2
+            exit 1
+          fi
+
   artifact:
     name: Build artifact (${{ matrix.suffix }})
     runs-on: ubuntu-latest
