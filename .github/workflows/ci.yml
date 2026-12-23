@@ -59,8 +59,14 @@ jobs:
       - name: Run root e2e tests
         shell: bash
         run: |
-          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'integration-*' ! -name '*.d' | head -n1)
-          test -n "$bin"
+          # Cargo's artifact layout differs across versions (deps/ vs
+          # build/<hash>/out/), so search the whole debug tree.
+          bin=$(find target/debug -type f -executable -name 'integration-*' ! -name '*.d' | head -n1)
+          if [ -z "$bin" ]; then
+            echo "integration test binary not found; debug tree:" >&2
+            find target/debug -type f >&2
+            exit 1
+          fi
           # Run only the root-only tests as root on this disposable runner; the
           # non-root test job covers the rest.
           sudo env "PATH=$PATH:/usr/sbin:/sbin" "$bin" --test-threads=1 --nocapture test_root_ 2>&1 | tee root-e2e.log

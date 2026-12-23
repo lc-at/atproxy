@@ -12,9 +12,11 @@ RUN cargo build --release --locked --bin atproxy
 # Same profile as the binary so the test lands in target/release/deps.
 RUN cargo test --release --locked --test integration --no-run
 # Grab the compiled integration test binary; fail the build if it is missing.
+# Search the whole release tree: cargo's artifact layout differs across
+# versions (deps/ vs build/<hash>/out/).
 RUN set -e; \
-    test_bin="$(find target/release/deps -maxdepth 1 -type f -executable -name 'integration-*' ! -name '*.d' | head -n1)"; \
-    test -n "$test_bin" || { echo "integration test binary not found" >&2; exit 1; }; \
+    test_bin="$(find target/release -type f -executable -name 'integration-*' ! -name '*.d' | head -n1)"; \
+    test -n "$test_bin" || { echo "integration test binary not found; release tree:" >&2; find target/release >&2; exit 1; }; \
     cp "$test_bin" /build/integration-test
 
 FROM debian:bookworm-slim
