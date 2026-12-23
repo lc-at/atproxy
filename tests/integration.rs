@@ -816,8 +816,14 @@ root_test!(test_root_dns_offload_and_txt_relay, {
 
     // Non-address qtypes can't be offloaded: TXT relays to the app's DNS
     // server and NXDOMAIN comes back verbatim.
-    let resp = run_as(UID_TEST, dns_query_cmd("nx.test", 16)).await.stdout;
-    assert!(resp.len() >= 12, "short relayed response: {resp:?}");
+    let out = run_as(UID_TEST, dns_query_cmd("nx.test", 16)).await;
+    let resp = out.stdout.clone();
+    assert!(
+        resp.len() >= 12,
+        "short relayed response: {resp:?}, nc stderr: {:?}, upstream_seen: {}",
+        String::from_utf8_lossy(&out.stderr),
+        upstream_queries.load(Ordering::SeqCst)
+    );
     assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
     assert_eq!(resp[3] & 0x0f, 3, "NXDOMAIN must be relayed, not swallowed");
     assert_eq!(

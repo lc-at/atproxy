@@ -256,8 +256,10 @@ impl Proc {
     pub fn spawn(bin: &str, args: &[&str]) -> Self {
         let child = Command::new(bin)
             .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            // Surface atproxy's tracing logs (stdout) and errors in the test
+            // output — a failing e2e test is otherwise undebuggable.
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap_or_else(|e| panic!("failed to spawn {bin}: {e}"));
         Self { child }
