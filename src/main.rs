@@ -380,7 +380,7 @@ async fn main() {
                         let stats = stats.clone();
                         let excludes = excludes.clone();
                         let names = Arc::clone(&names);
-                        tokio::spawn(relay::handle(client, proxy_addr, stats, excludes, names));
+                        tokio::spawn(relay::handle(client, proxy_addr, listen_port, stats, excludes, names));
                     }
                     Err(e) => {
                         error!(error = %e, "accept error");

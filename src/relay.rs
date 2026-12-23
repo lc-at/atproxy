@@ -6,7 +6,7 @@
 //! origin (passthrough). Otherwise the connection is tunneled through the
 //! upstream proxy via an HTTP CONNECT handshake.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,12 +227,13 @@ fn connect_authority(orig_dst: SocketAddr, names: &NameMap) -> Option<String> {
 pub async fn handle(
     client: TcpStream,
     proxy_addr: SocketAddr,
+    listen_port: u16,
     stats: Arc<Stats>,
     excludes: Arc<ExcludeList>,
     names: Arc<NameMap>,
 ) {
     stats.conn_open();
-    match relay_inner(client, proxy_addr, &stats, &excludes, &names).await {
+    match relay_inner(client, proxy_addr, listen_port, &stats, &excludes, &names).await {
         Ok(()) => stats.conn_close(true),
         Err(e) => {
             debug!(error = %e, "connection ended with error");
@@ -244,12 +245,22 @@ pub async fn handle(
 async fn relay_inner(
     client: TcpStream,
     proxy_addr: SocketAddr,
+    listen_port: u16,
     stats: &Stats,
     excludes: &ExcludeList,
     names: &NameMap,
 ) -> io::Result<()> {
     let orig_dst = get_original_dst(&client)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SO_ORIGINAL_DST failed"))?;
+
+    // A direct (non-redirected) connection to atproxy's own listen port —
+    // a readiness probe or a feedback loop. Its "original destination" is the
+    // listener itself; relaying it upstream invites the proxy to dial right
+    // back into this listener forever.
+    if is_self_probe(orig_dst, listen_port) {
+        debug!(?orig_dst, "dropping direct connection to the listener");
+        return Ok(());
+    }
 
     // Names atproxy answered in DNS always go to the proxy as CONNECT
     // name:port — that is the whole point — even when the (fake) IP falls in
@@ -278,6 +289,20 @@ async fn relay_inner(
         ));
     };
     relay_via_proxy(client, proxy_addr, orig_dst, &authority, stats).await
+}
+
+/// Whether `orig_dst` is atproxy's own loopback listen port (i.e. the client
+/// connected straight to the listener instead of being redirected).
+fn is_self_probe(orig_dst: SocketAddr, listen_port: u16) -> bool {
+    if orig_dst.port() != listen_port {
+        return false;
+    }
+    match orig_dst.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 /// Relay directly to the destination, bypassing the upstream proxy.
@@ -538,6 +563,31 @@ mod tests {
         names.force_name("evil\r\nX-Injected: 1", evil);
         let dst = SocketAddr::new(evil, 443);
         assert_eq!(connect_authority(dst, &names), None);
+    }
+
+    // ---------- is_self_probe ----------
+
+    #[test]
+    fn self_probe_detects_direct_listener_connections() {
+        let v4: SocketAddr = "127.0.0.1:15280".parse().unwrap();
+        assert!(is_self_probe(v4, 15280));
+        let v4_any: SocketAddr = "127.1.2.3:15280".parse().unwrap();
+        assert!(is_self_probe(v4_any, 15280));
+        let v6: SocketAddr = "[::1]:15280".parse().unwrap();
+        assert!(is_self_probe(v6, 15280));
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:15280".parse().unwrap();
+        assert!(is_self_probe(mapped, 15280));
+    }
+
+    #[test]
+    fn self_probe_ignores_real_destinations() {
+        // Redirected traffic to a remote host that happens to use the same
+        // port number must still be proxied.
+        let remote: SocketAddr = "1.2.3.4:15280".parse().unwrap();
+        assert!(!is_self_probe(remote, 15280));
+        // A loopback destination on a different port is a real service.
+        let other: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        assert!(!is_self_probe(other, 15280));
     }
 
     // ---------- copy_both ----------
