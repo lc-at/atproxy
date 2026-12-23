@@ -820,7 +820,8 @@ root_test!(test_root_dns_offload_and_txt_relay, {
     let resp = out.stdout.clone();
     assert!(
         resp.len() >= 12,
-        "short relayed response: {resp:?}, nc stderr: {:?}, upstream_seen: {}",
+        "short relayed response: {resp:?}, status: {:?}, nc stderr: {:?}, upstream_seen: {}",
+        out.status.code(),
         String::from_utf8_lossy(&out.stderr),
         upstream_queries.load(Ordering::SeqCst)
     );

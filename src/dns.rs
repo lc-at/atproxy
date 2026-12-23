@@ -377,6 +377,7 @@ pub async fn handle_query(
 
     // 3. Non-address qtypes (TXT, MX, ...) can't be offloaded to a CONNECT
     // proxy: relay to the queried server, NXDOMAIN and all, verbatim.
+    debug!(?orig_dst, "relaying non-address query upstream");
     let response = match orig_dst {
         Some(server) => match forward_once(server, query, budget).await {
             Ok(resp) => {
@@ -435,6 +436,7 @@ async fn forward_once(server: SocketAddr, query: &[u8], budget: Duration) -> IoR
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(server).await?;
     sock.send(query).await?;
+    debug!(%server, "query sent upstream");
 
     let exchange = async {
         let mut buf = vec![0u8; 65535];
@@ -494,6 +496,7 @@ pub async fn serve(
     let sock = Arc::new(sock);
     loop {
         let (query, client, orig_dst) = recv_query(&sock).await?;
+        debug!(%client, ?orig_dst, len = query.len(), "DNS datagram received");
         let listener = Arc::clone(&sock);
         let overrides = Arc::clone(&overrides);
         let names = Arc::clone(&names);
@@ -588,6 +591,7 @@ fn orig_dst_from_cmsg(cm: ControlMessageOwned) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
     use tokio::net::UdpSocket;
 
     /// Query for `over.test` IN with ID 0x1234 and DNS-0x20 casing on.
@@ -1098,5 +1102,58 @@ mod tests {
             return;
         };
         assert!(prepare(&sock).is_ok());
+    }
+
+    /// The cmsg original-destination path, testable without iptables: for a
+    /// non-redirected datagram the "original destination" is the local address
+    /// the client sent to. REDIRECTed datagrams must report their pre-NAT
+    /// address the same way — a wrong value would forward queries to the
+    /// wrong place (or straight back into this listener).
+    #[tokio::test]
+    async fn recv_query_reports_original_destination() {
+        let norm = |s: SocketAddr| match s.ip() {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(s.ip()),
+            ip => ip,
+        };
+        // (listener bind, client bind). The dual-stack + IPv4 client case is
+        // the production shape of the DNS listener.
+        let cases: [(&str, &str); 3] = [
+            ("127.0.0.1:0", "127.0.0.1:0"),
+            ("[::]:0", "127.0.0.1:0"),
+            ("[::]:0", "[::1]:0"),
+        ];
+        for (bind, client_bind) in cases {
+            let Ok(listener) = UdpSocket::bind(bind).await else {
+                eprintln!("skipping {bind}: unavailable");
+                continue;
+            };
+            if prepare(&listener).is_err() {
+                eprintln!("skipping {bind}: prepare failed");
+                continue;
+            }
+            let port = listener.local_addr().unwrap().port();
+            let dest: SocketAddr = if client_bind.starts_with('[') {
+                (Ipv6Addr::LOCALHOST, port).into()
+            } else {
+                (Ipv4Addr::LOCALHOST, port).into()
+            };
+            let Ok(client) = UdpSocket::bind(client_bind).await else {
+                eprintln!("skipping {bind}: client {client_bind} unavailable");
+                continue;
+            };
+            if client.send_to(b"\x12\x34\x01\x00", dest).await.is_err() {
+                eprintln!("skipping {bind} -> {dest}: send unavailable");
+                continue;
+            }
+            let got = tokio::time::timeout(Duration::from_secs(2), recv_query(&listener))
+                .await
+                .expect("recv_query timed out")
+                .unwrap()
+                .2;
+            assert!(
+                got.is_some_and(|d| d.port() == dest.port() && norm(d) == norm(dest)),
+                "bind {bind}, sent to {dest}: got orig_dst {got:?}"
+            );
+        }
     }
 }

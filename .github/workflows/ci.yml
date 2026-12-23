@@ -69,7 +69,7 @@ jobs:
           fi
           # Run only the root-only tests as root on this disposable runner; the
           # non-root test job covers the rest.
-          sudo env "PATH=$PATH:/usr/sbin:/sbin" "$bin" --test-threads=1 --nocapture test_root_ 2>&1 | tee root-e2e.log
+          sudo env "PATH=$PATH:/usr/sbin:/sbin" RUST_LOG=atproxy=debug "$bin" --test-threads=1 --nocapture test_root_ 2>&1 | tee root-e2e.log
           if grep -q '^skipping:' root-e2e.log; then
             echo "root e2e tests were skipped instead of running:" >&2
             grep -n '^skipping:' root-e2e.log >&2
