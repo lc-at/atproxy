@@ -612,11 +612,10 @@ All items below were run while implementing the tasks:
       integration tests pass
 - [x] `docker build -t atproxy-tests .` (podman) — builds, no hidden failures
 - [x] `podman run --rm --cap-add=NET_ADMIN atproxy-tests` — 38 tests pass
-- [ ] Root e2e tests with real iptables — *skipped gracefully in this
-      environment* (rootless container kernel refuses netfilter module
-      autoload: `xt_owner`/nat chain types unavailable). They run on rootful
-      Docker/CI; the suite probes `iptables_usable()` and skips with a clear
-      message elsewhere. The mock-based rollback test passes everywhere.
+- [x] Root e2e tests with real iptables — **13/13 pass in the CI `root-e2e`
+      job** (ephemeral Ubuntu runner, `sudo`, real kernel NAT + iptables).
+      They skip gracefully in environments whose kernel refuses netfilter
+      module autoload (probed via `iptables_usable()`).
 - [ ] Musl static-link check runs in CI (`Verify static binary` step in
       `ci.yml`/`release.yml`); not runnable in this environment (no musl gcc).
 
