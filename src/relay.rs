@@ -293,7 +293,7 @@ async fn relay_inner(
 
 /// Whether `orig_dst` is atproxy's own loopback listen port (i.e. the client
 /// connected straight to the listener instead of being redirected).
-fn is_self_probe(orig_dst: SocketAddr, listen_port: u16) -> bool {
+pub(crate) fn is_self_probe(orig_dst: SocketAddr, listen_port: u16) -> bool {
     if orig_dst.port() != listen_port {
         return false;
     }

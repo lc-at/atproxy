@@ -43,6 +43,9 @@ pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// TTL for synthetic `--resolve` answers.
 const TTL: u32 = 60;
+/// The DNS port. The iptables REDIRECT rule matches `--dport 53` only, so a
+/// genuine pre-NAT destination always carries this port.
+const DNS_PORT: u16 = 53;
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
@@ -497,6 +500,21 @@ pub async fn serve(
     loop {
         let (query, client, orig_dst) = recv_query(&sock).await?;
         debug!(%client, ?orig_dst, len = query.len(), "DNS datagram received");
+        // Reject a self-referential "original destination": some kernels
+        // report the post-DNAT local address (this listener) instead of the
+        // pre-NAT resolver, and forwarding to it would loop the query straight
+        // back into this socket forever. Genuine values have port 53.
+        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let raw = orig_dst;
+        let orig_dst =
+            raw.filter(|d| d.port() == DNS_PORT && !crate::relay::is_self_probe(*d, local_port));
+        if raw.is_some() && orig_dst.is_none() {
+            warn!(
+                local_port,
+                orig_dst = ?raw,
+                "rejecting non-53 or self-referential original destination from cmsg"
+            );
+        }
         let listener = Arc::clone(&sock);
         let overrides = Arc::clone(&overrides);
         let names = Arc::clone(&names);
@@ -535,10 +553,18 @@ async fn recv_query(sock: &UdpSocket) -> IoResult<(Vec<u8>, SocketAddr, Option<S
                 let client = msg.address.and_then(sockaddr_to_std).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no source")
                 })?;
-                let orig_dst = msg
-                    .cmsgs()
-                    .ok()
-                    .and_then(|mut it| it.find_map(orig_dst_from_cmsg));
+                let orig_dst = msg.cmsgs().ok().and_then(|it| {
+                    let cands: Vec<SocketAddr> = it.filter_map(orig_dst_from_cmsg).collect();
+                    // Some kernels report the post-DNAT local address in one
+                    // cmsg and the true pre-NAT destination in another. A
+                    // genuine REDIRECTed query always has port 53 (the rule
+                    // matches `--dport 53`), so prefer that candidate.
+                    cands
+                        .iter()
+                        .find(|d| d.port() == DNS_PORT)
+                        .or_else(|| cands.first())
+                        .copied()
+                });
                 (msg.bytes, client, orig_dst)
             };
             Ok((buf[..n].to_vec(), client, orig_dst))
