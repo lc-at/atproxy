@@ -318,16 +318,31 @@ pub fn is_root() -> bool {
 
 pub fn uid_rules_count(uid: u32) -> u32 {
     let output = Command::new("iptables")
-        .args(["-t", "nat", "-n", "-L", "OUTPUT", "--line-numbers"])
+        .args(["-t", "nat", "-S", "OUTPUT"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let uid_s = uid.to_string();
     stdout
         .lines()
-        .filter(|l| l.contains(&uid.to_string()) && l.contains("--uid-owner"))
+        .filter(|l| {
+            // Token match like `rule_matches_uid`: `--uid-owner 1000` must not
+            // match `--uid-owner 10000`. (-L output spells it "owner UID match
+            // 10000", which is why this used to always count zero.)
+            let mut it = l.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "--uid-owner" && it.next() == Some(uid_s.as_str()) {
+                    return true;
+                }
+            }
+            false
+        })
         .count() as u32
 }
 
+/// Run `cmd` as the test user. Blocks the calling thread — inside async tests
+/// use `integration::run_as` instead, or the tokio runtime starves the mock
+/// servers the command is talking to.
 pub fn run_as_uid(uid: u32, cmd: &str) -> std::process::Output {
     if which("gosu") {
         Command::new("gosu")

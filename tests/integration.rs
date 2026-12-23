@@ -592,7 +592,12 @@ root_test!(test_root_e2e_traffic_relay, {
     assert!(wait_for_port(TPROXY_PORT).await);
 
     let result = String::from_utf8_lossy(
-        &run_as_uid(UID_TEST, "echo RELAY_TEST | nc -w3 10.0.0.1 19999").stdout,
+        &run_as(
+            UID_TEST,
+            "echo RELAY_TEST | nc -w3 10.0.0.1 19999".to_string(),
+        )
+        .await
+        .stdout,
     )
     .into_owned();
     assert!(
@@ -783,7 +788,7 @@ root_test!(test_root_dns_offload_and_txt_relay, {
     assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
 
     // --resolve pins a real IP, answered without touching upstream.
-    let resp = run_as_uid(UID_TEST, &dns_query_cmd("over.test", 1)).stdout;
+    let resp = run_as(UID_TEST, dns_query_cmd("over.test", 1)).await.stdout;
     assert!(resp.len() >= 12, "short override response: {resp:?}");
     assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
     assert_eq!(resp[3] & 0x0f, 0, "override must answer NOERROR");
@@ -795,7 +800,7 @@ root_test!(test_root_dns_offload_and_txt_relay, {
     assert_eq!(&resp[resp.len() - 4..], &[10, 1, 2, 3], "A record payload");
 
     // Everything else gets a fake IP (127.1.0.0/16): no resolution on-device.
-    let resp = run_as_uid(UID_TEST, &dns_query_cmd("fake.test", 1)).stdout;
+    let resp = run_as(UID_TEST, dns_query_cmd("fake.test", 1)).await.stdout;
     assert!(resp.len() >= 12, "short fake-IP response: {resp:?}");
     assert_eq!(resp[3] & 0x0f, 0, "fake answer must be NOERROR");
     assert_eq!(
@@ -811,7 +816,7 @@ root_test!(test_root_dns_offload_and_txt_relay, {
 
     // Non-address qtypes can't be offloaded: TXT relays to the app's DNS
     // server and NXDOMAIN comes back verbatim.
-    let resp = run_as_uid(UID_TEST, &dns_query_cmd("nx.test", 16)).stdout;
+    let resp = run_as(UID_TEST, dns_query_cmd("nx.test", 16)).await.stdout;
     assert!(resp.len() >= 12, "short relayed response: {resp:?}");
     assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
     assert_eq!(resp[3] & 0x0f, 3, "NXDOMAIN must be relayed, not swallowed");
@@ -843,7 +848,7 @@ root_test!(test_root_connect_uses_hostname_for_faked_names, {
     assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
 
     // A name the device cannot resolve yields a fake IP...
-    let resp = run_as_uid(UID_TEST, &dns_query_cmd("fake.test", 1)).stdout;
+    let resp = run_as(UID_TEST, dns_query_cmd("fake.test", 1)).await.stdout;
     assert!(resp.len() >= 16, "short fake-IP response: {resp:?}");
     let fake = format!(
         "{}.{}.{}.{}",
@@ -855,7 +860,9 @@ root_test!(test_root_connect_uses_hostname_for_faked_names, {
 
     // ...and the connection to it becomes CONNECT fake.test:19999 — the
     // proxy resolves the name, atproxy never did.
-    let out = run_as_uid(UID_TEST, &format!("echo HELLO | nc -w3 {fake} 19999")).stdout;
+    let out = run_as(UID_TEST, format!("echo HELLO | nc -w3 {fake} 19999"))
+        .await
+        .stdout;
     assert!(
         String::from_utf8_lossy(&out).contains("HELLO"),
         "tunnel through proxy must carry the payload, got: {out:?}"
@@ -1326,7 +1333,12 @@ root_test!(test_root_exclude_bypasses_proxy, {
 
     // Connection to the excluded IP should succeed (direct passthrough).
     let result = String::from_utf8_lossy(
-        &run_as_uid(UID_TEST, "echo EXCL_DIRECT | nc -w3 10.0.0.2 29998").stdout,
+        &run_as(
+            UID_TEST,
+            "echo EXCL_DIRECT | nc -w3 10.0.0.2 29998".to_string(),
+        )
+        .await
+        .stdout,
     )
     .into_owned();
     assert!(
@@ -1374,7 +1386,12 @@ root_test!(test_root_exclude_does_not_break_proxy_path, {
 
     // 10.0.0.5 is outside the excluded CIDR → must go through the proxy.
     let result = String::from_utf8_lossy(
-        &run_as_uid(UID_TEST, "echo VIA_PROXY | nc -w3 10.0.0.5 29997").stdout,
+        &run_as(
+            UID_TEST,
+            "echo VIA_PROXY | nc -w3 10.0.0.5 29997".to_string(),
+        )
+        .await
+        .stdout,
     )
     .into_owned();
     assert!(
