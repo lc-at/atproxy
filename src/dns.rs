@@ -28,8 +28,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use nix::sys::socket::{
-    ControlMessageOwned, MsgFlags, SockaddrIn, SockaddrIn6, SockaddrStorage, recvmsg, setsockopt,
-    sockopt,
+    ControlMessageOwned, MsgFlags, SockaddrIn, SockaddrIn6, SockaddrStorage, getsockopt, recvmsg,
+    setsockopt, sockopt,
 };
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -47,6 +47,12 @@ const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 
+/// Base network of the fake-IP pool. `iptables` redirects this range to the
+/// TCP listener, so the rule and the allocator must share it.
+pub(crate) const FAKE_IP_BASE: Ipv4Addr = Ipv4Addr::new(127, 1, 0, 0);
+/// Prefix length of the fake-IP pool (`127.1.0.0/16`).
+pub(crate) const FAKE_IP_PREFIX: u8 = 16;
+
 /// Static name → IP overrides from `--resolve`.
 pub struct Overrides {
     map: HashMap<String, IpAddr>,
@@ -63,7 +69,7 @@ impl Overrides {
                 .split_once('=')
                 .ok_or_else(|| format!("expected NAME=IP, got {entry:?}"))?;
             let name = normalize_name(name);
-            if name.is_empty() || name.contains(char::is_whitespace) {
+            if !is_valid_hostname(&name) {
                 return Err(format!("bad name in {entry:?}"));
             }
             let ip: IpAddr = ip
@@ -91,6 +97,27 @@ impl Overrides {
 /// Canonical comparison form: trimmed, one trailing dot dropped, lowercased.
 fn normalize_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether `name` is a plain ASCII hostname that is safe both as a DNS name
+/// and inside the raw HTTP `CONNECT` request line of the upstream proxy.
+///
+/// Names flow from app-supplied DNS queries into `CONNECT {name}:{port}`, so
+/// anything outside `[alnum, '-', '_', '.']` is refused: CR/LF here would be
+/// HTTP request injection, and `:`, `/`, spaces and control bytes have no
+/// business in a DNS name. Normal label rules apply (1–63 bytes per label,
+/// 1–253 total).
+pub(crate) fn is_valid_hostname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// Fake-IP name map: DNS answers with synthetic addresses from
@@ -121,24 +148,43 @@ impl NameMap {
     /// Fake IP for `name`, allocated once and stable across queries.
     /// Loopback range: already routed, so the app's connect() succeeds and
     /// hits the REDIRECT rules without any extra route plumbing.
-    pub fn fake_for(&self, name: &str) -> IpAddr {
+    ///
+    /// Returns `None` for an invalid name or when the 127.1.0.0/16 pool is
+    /// exhausted. Live mappings are never overwritten: after wrap-around,
+    /// already-taken addresses are skipped.
+    pub fn fake_for(&self, name: &str) -> Option<IpAddr> {
         let name = normalize_name(name);
+        if !is_valid_hostname(&name) {
+            return None;
+        }
         let mut g = self.inner.write().unwrap();
         if let Some(ip) = g.to_ip.get(&name) {
-            return *ip;
+            return Some(*ip);
         }
-        let n = g.next;
-        g.next = g.next.wrapping_add(1).max(1);
-        let ip = IpAddr::V4(Ipv4Addr::new(127, 1, (n >> 8) as u8, (n & 0xff) as u8));
-        g.to_name.insert(ip, name.clone());
-        g.to_ip.insert(name, ip);
-        ip
+        for _ in 0..u16::MAX {
+            let n = g.next;
+            g.next = g.next.wrapping_add(1).max(1);
+            let ip = IpAddr::V4(Ipv4Addr::from(u32::from(FAKE_IP_BASE) | u32::from(n)));
+            if let std::collections::hash_map::Entry::Vacant(slot) = g.to_name.entry(ip) {
+                slot.insert(name.clone());
+                g.to_ip.insert(name, ip);
+                return Some(ip);
+            }
+        }
+        None
     }
 
     /// Name behind a destination IP, when the address came from a fake-IP
     /// answer (or, transitively, anything atproxy answered for).
     pub fn name_for(&self, ip: IpAddr) -> Option<String> {
         self.inner.read().unwrap().to_name.get(&ip).cloned()
+    }
+
+    /// Test-only: insert a raw name mapping, bypassing validation.
+    #[cfg(test)]
+    pub(crate) fn force_name(&self, name: &str, ip: IpAddr) {
+        let mut g = self.inner.write().unwrap();
+        g.to_name.insert(ip, name.to_string());
     }
 }
 
@@ -275,9 +321,23 @@ pub async fn handle_query(
     names: &NameMap,
     budget: Duration,
 ) {
+    // Too short for a DNS header: nothing sensible can be parsed or echoed
+    // back, so drop it instead of indexing blindly.
+    if query.len() < 12 {
+        debug!(
+            len = query.len(),
+            "dropping DNS datagram shorter than a header"
+        );
+        return;
+    }
     let question = parse_question(query);
 
-    if let Some(q) = question.as_ref().filter(|q| q.qclass == CLASS_IN) {
+    // Invalid hostnames never get synthetic answers: a name that cannot be
+    // echoed safely into the proxy's CONNECT line must not reach `NameMap`.
+    if let Some(q) = question
+        .as_ref()
+        .filter(|q| q.qclass == CLASS_IN && is_valid_hostname(&q.name))
+    {
         // 1. Static override wins immediately: a real pinned IP, and the
         // connection will go straight to it.
         if let Some(ip) = overrides.get(&q.name) {
@@ -290,10 +350,17 @@ pub async fn handle_query(
         // and let the upstream proxy resolve the name inside CONNECT.
         match q.qtype {
             QTYPE_A => {
-                let fake = names.fake_for(&q.name);
-                let resp = override_response(query, q, fake);
-                info!(name = %q.name, fake = %fake, "DNS fake-IP answer; resolution offloaded to proxy");
-                send(listener, client, resp).await;
+                match names.fake_for(&q.name) {
+                    Some(fake) => {
+                        let resp = override_response(query, q, fake);
+                        info!(name = %q.name, fake = %fake, "DNS fake-IP answer; resolution offloaded to proxy");
+                        send(listener, client, resp).await;
+                    }
+                    None => {
+                        warn!(name = %q.name, "fake-IP pool exhausted; answering SERVFAIL");
+                        send(listener, client, servfail(query, q.end)).await;
+                    }
+                }
                 return;
             }
             QTYPE_AAAA => {
@@ -348,43 +415,72 @@ async fn send(listener: &UdpSocket, client: SocketAddr, resp: Option<Vec<u8>>) {
 }
 
 /// Forward one query to `server` and return the matching response.
-/// A response with a foreign ID (off-path spoof) is ignored, not relayed.
+///
+/// The socket is *connected* to `server`, so the kernel drops datagrams from
+/// any other source (off-path spoof). Responses with a foreign ID or without
+/// the QR bit are ignored, not relayed. `budget` bounds the whole exchange
+/// against the real clock; ignored datagrams cost no extra time.
 async fn forward_once(server: SocketAddr, query: &[u8], budget: Duration) -> IoResult<Vec<u8>> {
+    if query.len() < 12 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "query too short",
+        ));
+    }
     let bind: SocketAddr = if server.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
     };
     let sock = UdpSocket::bind(bind).await?;
-    sock.send_to(query, server).await?;
+    sock.connect(server).await?;
+    sock.send(query).await?;
 
-    let mut buf = vec![0u8; 65535];
-    let mut remaining = budget;
-    loop {
-        let (n, from) = timeout(remaining, sock.recv_from(&mut buf))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timeout"))??;
-        if n >= 2 && buf[..2] == query[..2] {
-            buf.truncate(n);
-            return Ok(buf);
+    let exchange = async {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let n = sock.recv(&mut buf).await?;
+            if n >= 12 && buf[..2] == query[..2] && buf[2] & 0x80 != 0 {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            debug!("ignoring DNS datagram with wrong ID or QR bit");
         }
-        debug!(%from, "ignoring DNS response with mismatched ID");
-        let elapsed = budget.saturating_sub(remaining);
-        remaining = budget.saturating_sub(elapsed + Duration::from_millis(250));
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "upstream timeout",
-            ));
-        }
+    };
+
+    match timeout(budget, exchange).await {
+        Ok(inner) => inner,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "upstream timeout",
+        )),
     }
 }
 
 /// Ask the kernel to report each datagram's pre-REDIRECT destination.
 /// Call once on the bound listener before [`serve`].
 pub fn prepare(sock: &UdpSocket) -> IoResult<()> {
-    setsockopt(sock, sockopt::Ipv4OrigDstAddr, &true)?;
-    setsockopt(sock, sockopt::Ipv6OrigDstAddr, &true)?;
+    if sock.local_addr()?.is_ipv6() {
+        setsockopt(sock, sockopt::Ipv6OrigDstAddr, &true)
+            .map_err(|e| std::io::Error::other(format!("IPV6_RECVORIGDSTADDR: {e}")))?;
+        // IPv4-mapped datagrams only exist on a dual-stack socket, and report
+        // their destination via the IPv4 option. Some kernels refuse that
+        // option on an AF_INET6 socket — those still work for IPv6 and for
+        // synthetic answers, so warn instead of failing startup.
+        let v6_only = getsockopt(sock, sockopt::Ipv6V6Only).unwrap_or(false);
+        if !v6_only && let Err(e) = setsockopt(sock, sockopt::Ipv4OrigDstAddr, &true) {
+            warn!(
+                error = %e,
+                "IPv4 original-destination recovery unavailable on the IPv6 DNS \
+                 socket; relayed IPv4 DNS queries may get SERVFAIL"
+            );
+        }
+    } else {
+        // IPv4-only socket (the documented fallback): the IPv6 option would
+        // fail with ENOPROTOOPT and must not block startup.
+        setsockopt(sock, sockopt::Ipv4OrigDstAddr, &true)
+            .map_err(|e| std::io::Error::other(format!("IP_RECVORIGDSTADDR: {e}")))?;
+    }
     Ok(())
 }
 
@@ -652,8 +748,8 @@ mod tests {
     #[test]
     fn name_map_allocates_stable_fake_ips() {
         let names = NameMap::new();
-        let a = names.fake_for("Fake.Test.");
-        let b = names.fake_for("fake.test");
+        let a = names.fake_for("Fake.Test.").unwrap();
+        let b = names.fake_for("fake.test").unwrap();
         assert_eq!(a, b, "same name must map to the same fake IP");
         match a {
             IpAddr::V4(v4) => {
@@ -663,6 +759,165 @@ mod tests {
         }
         assert_eq!(names.name_for(a).as_deref(), Some("fake.test"));
         assert!(names.name_for("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn hostname_validation_accepts_real_names() {
+        for ok in [
+            "over.test",
+            "OvEr.TeSt",
+            "a-b_c.example",
+            "xn--bcher-kva.example",
+            "1.2.3.4",
+            "localhost",
+        ] {
+            assert!(is_valid_hostname(ok), "should accept {ok:?}");
+        }
+    }
+
+    #[test]
+    fn hostname_validation_rejects_injection_and_bad_shapes() {
+        for bad in [
+            "evil\r\nX-Injected: 1",
+            "evil\r",
+            "evil\n",
+            "evil name",
+            "evil:name",
+            "evil/name",
+            "evil;name",
+            "evil\"name",
+            "evil\0name",
+            "café",
+            "",
+            ".",
+            "a..b",
+            ".leading",
+            "trailing.",
+        ] {
+            assert!(!is_valid_hostname(bad), "should reject {bad:?}");
+        }
+        let long_label = "a".repeat(64);
+        assert!(!is_valid_hostname(&long_label));
+        let ok_label = "a".repeat(63);
+        assert!(is_valid_hostname(&ok_label));
+        let long_name = format!("{ok_label}.{ok_label}.{ok_label}.{}", "b".repeat(62));
+        assert!(!is_valid_hostname(&long_name), "{} bytes", long_name.len());
+    }
+
+    #[test]
+    fn overrides_reject_unsafe_names() {
+        assert!(Overrides::from_strs(["evil\r\nX: 1=1.2.3.4"]).is_err());
+        assert!(Overrides::from_strs(["evil name=1.2.3.4"]).is_err());
+        assert!(Overrides::from_strs(["evil:name=1.2.3.4"]).is_err());
+        assert!(Overrides::from_strs(["=1.2.3.4"]).is_err());
+    }
+
+    #[test]
+    fn fake_for_rejects_unsafe_names() {
+        let names = NameMap::new();
+        assert!(names.fake_for("evil\r\nX: 1").is_none());
+        assert!(names.fake_for("evil name").is_none());
+    }
+
+    #[test]
+    fn fake_ip_allocator_skips_taken_ips() {
+        let names = NameMap::new();
+        let first = names.fake_for("a.test").unwrap();
+        // Pre-occupy the next IP in the allocator's sequence.
+        let taken = IpAddr::V4(Ipv4Addr::new(127, 1, 0, 2));
+        names.force_name("taken.test", taken);
+        let second = names.fake_for("b.test").unwrap();
+        assert_ne!(second, taken, "allocator must skip live mappings");
+        assert_eq!(names.name_for(taken).as_deref(), Some("taken.test"));
+        assert_eq!(names.name_for(second).as_deref(), Some("b.test"));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn fake_ip_allocator_wraps_past_taken_ip() {
+        let names = NameMap::new();
+        let taken = IpAddr::V4(Ipv4Addr::new(127, 1, 255, 255));
+        names.force_name("taken.test", taken);
+        names.inner.write().unwrap().next = u16::MAX;
+        let ip = names.fake_for("wrap.test").unwrap();
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(127, 1, 0, 1)));
+        assert_eq!(names.name_for(taken).as_deref(), Some("taken.test"));
+    }
+
+    #[test]
+    fn fake_ip_exhaustion_returns_none_without_overwrite() {
+        let names = NameMap::new();
+        {
+            let mut g = names.inner.write().unwrap();
+            for n in 1..=u16::MAX {
+                let ip = IpAddr::V4(Ipv4Addr::new(127, 1, (n >> 8) as u8, (n & 0xff) as u8));
+                g.to_name.insert(ip, format!("reserved-{n}"));
+            }
+        }
+        assert!(names.fake_for("late.test").is_none(), "pool is full");
+        assert!(
+            !names.inner.read().unwrap().to_ip.contains_key("late.test"),
+            "exhaustion must not insert mappings"
+        );
+        // The pre-occupied mapping survives.
+        let one = IpAddr::V4(Ipv4Addr::new(127, 1, 0, 1));
+        assert_eq!(names.name_for(one).as_deref(), Some("reserved-1"));
+    }
+
+    #[tokio::test]
+    async fn exhausted_pool_answers_servfail() {
+        let names = NameMap::new();
+        {
+            let mut g = names.inner.write().unwrap();
+            for n in 1..=u16::MAX {
+                let ip = IpAddr::V4(Ipv4Addr::new(127, 1, (n >> 8) as u8, (n & 0xff) as u8));
+                g.to_name.insert(ip, format!("reserved-{n}"));
+            }
+        }
+        let resp = ask(query(), None, &no_overrides(), &names).await.unwrap();
+        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]) & 0xF, 2, "SERVFAIL");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0, "no answer");
+    }
+
+    #[tokio::test]
+    async fn unsafe_name_gets_no_fake_answer() {
+        // A query name with CR/LF must never reach NameMap or produce a fake
+        // answer — it would otherwise be echoed into the proxy CONNECT line.
+        let mut q = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let label = b"evil\r\nX-Injected: 1";
+        q.push(label.len() as u8);
+        q.extend_from_slice(label);
+        q.push(0);
+        q.extend_from_slice(&QTYPE_A.to_be_bytes());
+        q.push(0);
+        q.push(1);
+
+        let names = NameMap::new();
+        let resp = ask(q, None, &no_overrides(), &names).await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes([resp[2], resp[3]]) & 0xF,
+            2,
+            "unsafe name must not get a synthetic answer (SERVFAIL expected)"
+        );
+        assert_eq!(
+            u16::from_be_bytes([resp[6], resp[7]]),
+            0,
+            "no answer record"
+        );
+        assert!(
+            names.inner.read().unwrap().to_ip.is_empty(),
+            "unsafe name must not be inserted into NameMap"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_queries_get_no_answer_and_do_not_panic() {
+        for q in [&[][..], &[0x12], &[0x12, 0x34], &[0u8; 11]] {
+            let resp = ask(q.to_vec(), None, &no_overrides(), &NameMap::new()).await;
+            assert!(resp.is_none(), "short query must not be answered: {q:?}");
+        }
     }
 
     #[tokio::test]
@@ -747,5 +1002,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(u16::from_be_bytes([resp[2], resp[3]]) & 0xF, 2);
+    }
+
+    /// A reply with the query's ID but sent from a different source must not
+    /// be relayed; the real server's reply wins.
+    #[tokio::test]
+    async fn forward_once_ignores_spoofed_source() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut real = query();
+        real[2] = 0x81;
+        real[3] = 0x83; // QR + NXDOMAIN
+        let mut spoof = real.clone();
+        spoof[3] = 0x80; // QR + NOERROR — distinguishable from `real`
+
+        let server_task = tokio::spawn({
+            let real = real.clone();
+            let spoof = spoof.clone();
+            async move {
+                let mut buf = [0u8; 512];
+                let (_, from) = server.recv_from(&mut buf).await.unwrap();
+                // Off-path style: right ID, wrong source port.
+                let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                attacker.send_to(&spoof, from).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                server.send_to(&real, from).await.unwrap();
+            }
+        });
+
+        let resp = forward_once(addr, &query(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resp, real, "only the real server's reply must be relayed");
+        server_task.await.unwrap();
+    }
+
+    /// Wrong-ID datagrams cost no budget: a burst of junk immediately before
+    /// the real reply must not cause a timeout (the old fixed 250 ms-per-packet
+    /// deduction did exactly that).
+    #[tokio::test]
+    async fn forward_once_ignores_junk_without_burning_budget() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut real = query();
+        real[2] = 0x81;
+        real[3] = 0x83; // QR + NXDOMAIN
+
+        let server_task = tokio::spawn({
+            let real = real.clone();
+            async move {
+                let mut buf = [0u8; 512];
+                let (_, from) = server.recv_from(&mut buf).await.unwrap();
+                for _ in 0..8 {
+                    let mut junk = real.clone();
+                    junk[0] ^= 0xff; // wrong ID
+                    server.send_to(&junk, from).await.unwrap();
+                }
+                server.send_to(&real, from).await.unwrap();
+            }
+        });
+
+        let resp = forward_once(addr, &query(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(resp, real, "junk must not consume the timeout budget");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_once_rejects_short_queries() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let err = forward_once(
+            server.local_addr().unwrap(),
+            &[0x12],
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn prepare_accepts_ipv4_udp_socket() {
+        // Regression: the IPv6 option must not be required here — on an
+        // IPv4-only socket it fails with ENOPROTOOPT and used to abort
+        // startup of the documented fallback path.
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(prepare(&sock).is_ok());
+    }
+
+    #[tokio::test]
+    async fn prepare_accepts_ipv6_udp_socket() {
+        let Ok(sock) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("skipping: IPv6 unavailable");
+            return;
+        };
+        assert!(prepare(&sock).is_ok());
     }
 }

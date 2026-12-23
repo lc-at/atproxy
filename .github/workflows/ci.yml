@@ -19,12 +19,20 @@ jobs:
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - name: Unit tests
-        run: cargo test --bin atproxy
+      - name: Tests (unit + non-root integration)
+        run: cargo test --locked --all-targets -- --test-threads=1
 
       - name: Show version
         run: ./target/release/atproxy --version
@@ -62,7 +70,16 @@ jobs:
           sudo apt-get install -y -qq musl-tools
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify static binary
+        run: |
+          bin=target/${{ matrix.target }}/release/atproxy
+          readelf -l "$bin"
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo "ERROR: $bin is dynamically linked" >&2
+            exit 1
+          fi
 
       - name: Package binary
         run: |

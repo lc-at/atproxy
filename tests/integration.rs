@@ -13,7 +13,9 @@ const TPROXY_PORT: u16 = 15280;
 const PROXY_PORT: u16 = 18080;
 
 fn bin() -> String {
-    env!("CARGO_BIN_EXE_atproxy").to_string()
+    // The Docker harness ships the binary outside the build tree; allow an
+    // explicit path override there.
+    std::env::var("ATPROXY_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_atproxy").to_string())
 }
 
 #[test]
@@ -98,10 +100,16 @@ fn test_cli_no_args_shows_help() {
 #[test]
 fn test_cli_missing_proxy() {
     let output = Command::new(bin()).arg("10188").output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // Should print help (missing required proxy positional)
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Missing PROXY must fail with a clear message, not exit 1 silently.
+    assert!(!output.status.success(), "missing PROXY must fail");
     assert!(
-        stderr.contains("Usage") || stderr.contains("required") || output.status.code() == Some(1)
+        combined.contains("required") || combined.contains("Usage"),
+        "got: {combined}"
     );
 }
 
@@ -111,9 +119,17 @@ fn test_cli_bad_uid() {
         .args(["abc", "proxy:8080"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     // "abc" is not a valid UID and doesn't contain a dot (not a package)
-    assert!(stderr.contains("not a valid UID") || output.status.code() == Some(1));
+    assert!(!output.status.success(), "bad UID must fail");
+    assert!(
+        combined.contains("not a valid UID"),
+        "expected the UID diagnostic, got: {combined}"
+    );
 }
 
 #[test]
@@ -122,8 +138,43 @@ fn test_cli_comma_uids_bad_mixed() {
         .args(["10188,abc,10300", "proxy:8080"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("invalid UID") || output.status.code() == Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "mixed UID list must fail");
+    assert!(
+        combined.contains("invalid UID"),
+        "expected the invalid-UID diagnostic, got: {combined}"
+    );
+}
+
+#[test]
+fn test_cli_strict_requires_ipv6() {
+    // --strict without --ipv6 would leave IPv6 leaking: fail fast, before
+    // the root check (so this runs in any environment).
+    let output = Command::new(bin())
+        .args([
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "--strict without --ipv6 must fail"
+    );
+    assert!(
+        combined.contains("--ipv6"),
+        "expected the --ipv6 requirement, got: {combined}"
+    );
 }
 
 /// Test that atproxy applies the correct iptables rules when started.
@@ -298,21 +349,54 @@ fn test_ipv6_uses_ip6tables() {
     );
 }
 
-fn root_setup() {
-    if !is_root() {
-        return;
-    }
-    ensure_test_user(UID_TEST);
-    add_dummy_ip("10.0.0.1");
-    iptables_flush();
+/// `--clean` works with TARGET alone: PROXY is irrelevant when cleaning.
+#[test]
+fn test_clean_without_proxy_arg() {
+    let mock = MockIptables::install(UID_TEST);
+
+    let output = Command::new(bin())
+        .args(["--clean", &UID_TEST.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "--clean with TARGET only should succeed, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = mock.calls();
+    assert!(
+        calls.iter().any(|(_, args)| args.contains("-D")),
+        "cleanup must delete stale rules, got: {calls:?}"
+    );
 }
 
-fn root_cleanup() {
-    if !is_root() {
-        return;
-    }
-    iptables_flush();
-    remove_dummy_ip("10.0.0.1");
+/// `--clean` must exit non-zero when rule removal fails, not pretend success.
+#[test]
+fn test_clean_reports_failures() {
+    let mock = MockIptables::install_with_failure(UID_TEST, "-D");
+
+    let output = Command::new(bin())
+        .args(["--clean", &UID_TEST.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "failed cleanup must exit non-zero"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("could not be removed"),
+        "cleanup failure must be reported, got: {combined}"
+    );
+    let calls = mock.calls();
+    assert!(
+        calls.iter().any(|(_, args)| args.contains("-D")),
+        "the failing delete must at least be attempted, got: {calls:?}"
+    );
 }
 
 fn skip_unless_root() -> bool {
@@ -324,6 +408,48 @@ fn skip_unless_root() -> bool {
     }
 }
 
+/// Skip tests that expect atproxy to fail at the root check: under root (the
+/// Docker image runs as root) the binary would run for real and hang.
+fn skip_when_root() -> bool {
+    if is_root() {
+        eprintln!("skipping: expects a non-root run (would pass the root check)");
+        true
+    } else {
+        false
+    }
+}
+
+/// Best-effort removal of every rule the tests may have left for `UID_TEST`.
+fn clean_test_rules() {
+    let _ = Command::new(bin())
+        .args(["--clean", &UID_TEST.to_string()])
+        .output();
+    let _ = Command::new(bin())
+        .args(["--clean", "-6", &UID_TEST.to_string()])
+        .output();
+}
+
+/// RAII setup/cleanup for root tests: creates the test user, adds the base
+/// dummy IP, and removes test-UID rules on entry and exit — so a panicking
+/// test cannot leave rules behind. Never flushes whole chains.
+struct RootTestGuard;
+
+impl RootTestGuard {
+    fn new() -> Self {
+        ensure_test_user(UID_TEST);
+        add_dummy_ip("10.0.0.1");
+        clean_test_rules();
+        RootTestGuard
+    }
+}
+
+impl Drop for RootTestGuard {
+    fn drop(&mut self) {
+        clean_test_rules();
+        remove_dummy_ip("10.0.0.1");
+    }
+}
+
 macro_rules! root_test {
     ($name:ident, $body:expr) => {
         #[tokio::test]
@@ -331,9 +457,12 @@ macro_rules! root_test {
             if !skip_unless_root() {
                 return;
             }
-            root_setup();
+            if !iptables_usable() {
+                eprintln!("skipping: kernel lacks iptables nat/owner/REDIRECT support here");
+                return;
+            }
+            let _guard = RootTestGuard::new();
             $body;
-            root_cleanup();
         }
     };
 }
@@ -355,7 +484,7 @@ root_test!(test_root_iptables_apply_remove, {
         "rules should exist after start"
     );
 
-    drop(_ap);
+    _ap.stop();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         uid_rules_count(UID_TEST),
@@ -401,8 +530,53 @@ root_test!(test_root_clean_removes_stale_rules, {
     assert_eq!(uid_rules_count(UID_TEST), 0, "stale rule removed");
 });
 
+// A rule failure partway through setup must abort startup AND remove the
+// rules already installed for the UID (transactional setup). Uses mock
+// iptables, so beyond the root check no kernel netfilter is needed.
+#[tokio::test]
+async fn test_root_partial_rule_failure_rolls_back() {
+    if !skip_unless_root() {
+        return;
+    }
+    // The loopback RETURN is the last rule apply() installs; failing it must
+    // roll back the REDIRECT that succeeded before it.
+    let fail_on = format!("-I OUTPUT 1 -p tcp -m owner --uid-owner {UID_TEST} -d 127.0.0.0/8");
+    let mock = MockIptables::install_with_failure(UID_TEST, &fail_on);
+
+    let output = Command::new(bin())
+        .args([
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a partial rule failure must abort startup"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains("failed to remove"),
+        "rollback deletes should succeed, got: {combined}"
+    );
+    let calls = mock.calls();
+    assert!(
+        calls.iter().any(|(_, args)| args.contains("-D")),
+        "rollback must delete the rules already applied, got: {calls:?}"
+    );
+    drop(mock);
+}
+
 root_test!(test_root_e2e_traffic_relay, {
-    let (_, echo_h) = echo_server(19999).await;
+    // Bound on all addresses: the client reaches it via the dummy IP
+    // 10.0.0.1, not 127.0.0.1.
+    let (_, echo_h) = echo_server_any(19999).await;
     let (_, proxy_h) = connect_proxy(PROXY_PORT).await;
 
     let _ap = Proc::spawn(
@@ -426,13 +600,13 @@ root_test!(test_root_e2e_traffic_relay, {
         "echo through proxy chain, got: {result}"
     );
 
-    drop(_ap);
+    _ap.stop();
     echo_h.abort();
     proxy_h.abort();
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
-/// Number of nat OUTPUT rules that are a DROP matching UDP for `uid`.
+/// Number of filter OUTPUT rules that are a UDP DROP matching `uid`.
 fn udp_drop_rule_count(uid: u32) -> u32 {
     let output = Command::new("iptables")
         .args(["-t", "filter", "-n", "-L", "OUTPUT"])
@@ -446,6 +620,11 @@ fn udp_drop_rule_count(uid: u32) -> u32 {
 }
 
 root_test!(test_root_strict_installs_and_removes_udp_drop, {
+    // --strict requires --ipv6 (fail closed), which needs IPv6 NAT + stack.
+    if !ip6_nat_available() || tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+        eprintln!("skipping: IPv6 NAT/stack unavailable");
+        return;
+    }
     assert_eq!(
         udp_drop_rule_count(UID_TEST),
         0,
@@ -459,6 +638,7 @@ root_test!(test_root_strict_installs_and_removes_udp_drop, {
             &format!("127.0.0.1:{PROXY_PORT}"),
             "-p",
             &TPROXY_PORT.to_string(),
+            "-6",
             "--strict",
         ],
     );
@@ -469,7 +649,7 @@ root_test!(test_root_strict_installs_and_removes_udp_drop, {
         "--strict should add a UDP DROP rule"
     );
 
-    drop(_ap);
+    _ap.stop();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         udp_drop_rule_count(UID_TEST),
@@ -641,7 +821,7 @@ root_test!(test_root_dns_offload_and_txt_relay, {
         "only the TXT query may reach the upstream"
     );
 
-    drop(_ap);
+    _ap.stop();
     fake_h.abort();
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
@@ -686,7 +866,7 @@ root_test!(test_root_connect_uses_hostname_for_faked_names, {
         "CONNECT must carry the hostname"
     );
 
-    drop(_ap);
+    _ap.stop();
     echo_h.abort();
     proxy_h.abort();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -731,7 +911,7 @@ root_test!(test_root_dns_port_selection, {
         "DNS rule must target the selected port:\n{stdout}"
     );
 
-    drop(_ap);
+    _ap.stop();
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
@@ -794,13 +974,18 @@ root_test!(test_root_random_ports_end_to_end, {
         "CONNECT must carry the hostname"
     );
 
-    drop(_ap);
+    _ap.stop();
     echo_h.abort();
     proxy_h.abort();
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
 root_test!(test_root_strict_keeps_dns_alive, {
+    // --strict requires --ipv6 (fail closed), which needs IPv6 NAT + stack.
+    if !ip6_nat_available() || tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+        eprintln!("skipping: IPv6 NAT/stack unavailable");
+        return;
+    }
     let _ap = Proc::spawn(
         &bin(),
         &[
@@ -808,6 +993,7 @@ root_test!(test_root_strict_keeps_dns_alive, {
             &format!("127.0.0.1:{PROXY_PORT}"),
             "-p",
             &TPROXY_PORT.to_string(),
+            "-6",
             "--strict",
         ],
     );
@@ -856,7 +1042,7 @@ root_test!(test_root_strict_keeps_dns_alive, {
         "fake range"
     );
 
-    drop(_ap);
+    _ap.stop();
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
@@ -934,8 +1120,11 @@ fn test_cli_exclude_invalid_cidr() {
 
 #[test]
 fn test_cli_exclude_comma_separated() {
-    // Comma-separated list should be parsed (the binary will fail later at the
-    // root check, but the exclude parsing itself must succeed).
+    if skip_when_root() {
+        return;
+    }
+    // Comma-separated list should be parsed; the run then fails at the root
+    // check (asserted below), NOT at the exclude parse step.
     let output = Command::new(bin())
         .args([
             "--exclude",
@@ -945,16 +1134,22 @@ fn test_cli_exclude_comma_separated() {
         ])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // We expect to fail at the root check, NOT at the exclude parse step.
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
-        !stderr.contains("invalid") || !stderr.contains("--exclude"),
-        "comma-separated list should parse cleanly, stderr: {stderr}"
+        combined.contains("root required"),
+        "should reach the root check, got: {combined}"
     );
 }
 
 #[test]
 fn test_cli_exclude_repeated_flag() {
+    if skip_when_root() {
+        return;
+    }
     // `--exclude` may be specified multiple times; values accumulate.
     let output = Command::new(bin())
         .args([
@@ -967,10 +1162,14 @@ fn test_cli_exclude_repeated_flag() {
         ])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
-        !stderr.contains("invalid") || !stderr.contains("--exclude"),
-        "repeated --exclude should parse cleanly, stderr: {stderr}"
+        combined.contains("root required"),
+        "should reach the root check, got: {combined}"
     );
 }
 
@@ -981,6 +1180,9 @@ fn test_cli_exclude_repeated_flag() {
 /// bracket-stripping logic in main.rs.
 #[test]
 fn test_cli_proxy_bracketed_ipv6_accepted_until_root() {
+    if skip_when_root() {
+        return;
+    }
     let output = Command::new(bin())
         .args([&UID_TEST.to_string(), &format!("[::1]:{PROXY_PORT}")])
         .output()
@@ -1026,20 +1228,30 @@ fn test_cli_proxy_hostname_rejected() {
 /// the new bracket-stripping logic didn't break the v4 path).
 #[test]
 fn test_cli_proxy_plain_ipv4_accepted_until_root() {
+    if skip_when_root() {
+        return;
+    }
     let output = Command::new(bin())
         .args([&UID_TEST.to_string(), &format!("127.0.0.1:{PROXY_PORT}")])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
-        !stderr.contains("literal"),
-        "plain IPv4 proxy should parse, stderr: {stderr}"
+        !combined.contains("literal") && combined.contains("root required"),
+        "plain IPv4 proxy should reach the root check, got: {combined}"
     );
 }
 
 /// IPv6 entries in --exclude should be accepted at parse time.
 #[test]
 fn test_cli_exclude_ipv6_accepted() {
+    if skip_when_root() {
+        return;
+    }
     let output = Command::new(bin())
         .args([
             "--exclude",
@@ -1051,16 +1263,23 @@ fn test_cli_exclude_ipv6_accepted() {
         ])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
-        !stderr.contains("invalid") || !stderr.contains("--exclude"),
-        "IPv6 --exclude entries should parse cleanly, stderr: {stderr}"
+        combined.contains("root required"),
+        "IPv6 --exclude entries should parse cleanly, got: {combined}"
     );
 }
 
 /// Mixed IPv4 + IPv6 in a single comma-separated --exclude value.
 #[test]
 fn test_cli_exclude_mixed_family_comma() {
+    if skip_when_root() {
+        return;
+    }
     let output = Command::new(bin())
         .args([
             "--exclude",
@@ -1070,10 +1289,14 @@ fn test_cli_exclude_mixed_family_comma() {
         ])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
-        !stderr.contains("invalid") || !stderr.contains("--exclude"),
-        "mixed-family comma-separated --exclude should parse cleanly, stderr: {stderr}"
+        combined.contains("root required"),
+        "mixed-family comma-separated --exclude should parse cleanly, got: {combined}"
     );
 }
 
@@ -1119,7 +1342,7 @@ root_test!(test_root_exclude_bypasses_proxy, {
         "proxy should NOT have been contacted for excluded IP, but counter={count}"
     );
 
-    drop(_ap);
+    _ap.stop();
     remove_dummy_ip("10.0.0.2");
     echo_h.abort();
     proxy_h.abort();
@@ -1166,7 +1389,7 @@ root_test!(test_root_exclude_does_not_break_proxy_path, {
         "proxy should have been contacted exactly once, got {count}"
     );
 
-    drop(_ap);
+    _ap.stop();
     remove_dummy_ip("10.0.0.5");
     echo_h.abort();
     proxy_h.abort();

@@ -30,7 +30,7 @@ pub struct Cli {
     #[arg(short, long, default_value = "0")]
     pub port: u16,
 
-    /// Verbose per-connection logging (sets log level to debug).
+    /// Enable debug-level logging (same as `RUST_LOG=atproxy=debug`).
     #[arg(short, long)]
     pub verbose: bool,
 
@@ -39,6 +39,8 @@ pub struct Cli {
     pub ipv6: bool,
 
     /// Remove stale iptables rules for resolved UIDs and exit.
+    ///
+    /// PROXY is not needed for cleanup: `atproxy --clean TARGET` suffices.
     #[arg(long)]
     pub clean: bool,
 
@@ -58,22 +60,24 @@ pub struct Cli {
     /// around inspection. With this flag atproxy installs drop rules matching
     /// every UDP packet leaving the target UID except loopback and the direct
     /// path to the upstream proxy address, so no UDP can escape unproxied.
-    /// Implies `--dns`, so the app's DNS keeps working while UDP is locked
-    /// down.
+    /// Requires `--ipv6` (otherwise IPv6 UDP would still leak) and implies
+    /// `--dns`, so the app's DNS keeps working while UDP is locked down. Only
+    /// UDP is blocked — protocols other than TCP/UDP are not covered.
     #[arg(long)]
     pub strict: bool,
 
     /// Intercept DNS (UDP 53) queries from the target UID and offload
     /// resolution to the upstream proxy.
     ///
-    /// A/AAAA lookups are answered with synthetic fake IPs (127.1.0.0/16);
+    /// A lookups are answered with a synthetic fake IP (127.1.0.0/16) and
+    /// AAAA lookups get NODATA, so clients fall back to the faked A record;
     /// the TCP relay then opens `CONNECT name:port`, so the *proxy* resolves
     /// the name in its own DNS view — NXDOMAIN on the device can no longer
     /// kill a request before it is sent. `--resolve` pins a name to a real IP
-    /// instead (its connections go straight to that IP). Non-address qtypes
-    /// (TXT, MX, ...) can't be offloaded and are relayed to the app's DNS
-    /// server verbatim; every request gets exactly one answer (upstream
-    /// timeout yields SERVFAIL). Implied by `--strict` and by `--resolve`.
+    /// instead. Non-address qtypes (TXT, MX, ...) can't be offloaded and are
+    /// relayed to the app's DNS server verbatim; every request gets exactly
+    /// one answer (upstream timeout yields SERVFAIL). Implied by `--strict`
+    /// and by `--resolve`.
     #[arg(long)]
     pub dns: bool,
 
@@ -86,11 +90,12 @@ pub struct Cli {
     /// Pin DNS answers: `NAME=IP` entries.
     ///
     /// NAME's queries are answered with IP without touching the network, and
-    /// connections to NAME go straight to IP (no proxy-side resolution) —
-    /// useful to force one name to a fixed host, e.g. a local mock. `NAME` is
-    /// matched case-insensitively; an IPv4 target answers A queries, an IPv6
-    /// target AAAA. May be given multiple times and/or as a comma-separated
-    /// list.
+    /// connections to NAME are tunneled to IP through the upstream proxy
+    /// (CONNECT IP:port instead of CONNECT NAME:port) — useful to force one
+    /// name to a fixed host, e.g. a local mock. Add the IP to `--exclude` if
+    /// it should be reached directly instead. `NAME` is matched
+    /// case-insensitively; an IPv4 target answers A queries, an IPv6 target
+    /// AAAA. May be given multiple times and/or as a comma-separated list.
     #[arg(long, value_name = "NAME=IP", value_delimiter = ',')]
     pub resolve: Vec<String>,
 }

@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::dns::NameMap;
+use crate::dns::{NameMap, is_valid_hostname};
 use crate::exclude::ExcludeList;
 use crate::stats::Stats;
 
@@ -203,10 +203,22 @@ fn format_target_for_connect(addr: SocketAddr) -> String {
 /// CONNECT authority for a redirected destination: the app's DNS name when
 /// atproxy answered the lookup (so the upstream proxy resolves it — DNS is
 /// offloaded), else the IP literal.
-fn connect_authority(orig_dst: SocketAddr, names: &NameMap) -> String {
+///
+/// Returns `None` for an unsafe name (defense in depth: DNS ingress already
+/// rejects those). The caller must fail the connection instead of dialing the
+/// fake IP directly, which would loop back into the REDIRECT rules.
+fn connect_authority(orig_dst: SocketAddr, names: &NameMap) -> Option<String> {
     match names.name_for(orig_dst.ip()) {
-        Some(name) => format!("{name}:{}", orig_dst.port()),
-        None => format_target_for_connect(orig_dst),
+        Some(name) if is_valid_hostname(&name) => Some(format!("{name}:{}", orig_dst.port())),
+        Some(name) => {
+            warn!(
+                name = %name,
+                ip = %orig_dst.ip(),
+                "unsafe name in fake-IP map; refusing CONNECT"
+            );
+            None
+        }
+        None => Some(format_target_for_connect(orig_dst)),
     }
 }
 
@@ -220,10 +232,13 @@ pub async fn handle(
     names: Arc<NameMap>,
 ) {
     stats.conn_open();
-    let ok = relay_inner(client, proxy_addr, &stats, &excludes, &names)
-        .await
-        .is_ok();
-    stats.conn_close(ok);
+    match relay_inner(client, proxy_addr, &stats, &excludes, &names).await {
+        Ok(()) => stats.conn_close(true),
+        Err(e) => {
+            debug!(error = %e, "connection ended with error");
+            stats.conn_close(false);
+        }
+    }
 }
 
 async fn relay_inner(
@@ -256,7 +271,12 @@ async fn relay_inner(
         "original destination recovered"
     );
 
-    let authority = connect_authority(orig_dst, names);
+    let Some(authority) = connect_authority(orig_dst, names) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe name in fake-IP map",
+        ));
+    };
     relay_via_proxy(client, proxy_addr, orig_dst, &authority, stats).await
 }
 
@@ -315,39 +335,46 @@ async fn relay_via_proxy(
     copy_both(client, proxy, stats).await
 }
 
-/// Bidirectional copy between two streams; updates byte counters on success.
-async fn copy_both(a: TcpStream, b: TcpStream, stats: &Stats) -> io::Result<()> {
+/// Bidirectional copy between two streams.
+///
+/// A clean EOF on one side shuts down the other side's write half and keeps
+/// the opposite direction running. The first I/O error cancels the other
+/// direction and is returned — never silently swallowed. Byte counters are
+/// updated per direction as soon as that direction completes.
+async fn copy_both<A, B>(a: A, b: B, stats: &Stats) -> io::Result<()>
+where
+    A: io::AsyncRead + io::AsyncWrite + Unpin,
+    B: io::AsyncRead + io::AsyncWrite + Unpin,
+{
     let (mut ar, mut aw) = io::split(a);
     let (mut br, mut bw) = io::split(b);
 
     let up = async {
         let r = io::copy(&mut ar, &mut bw).await;
         let _ = bw.shutdown().await;
+        if let Ok(n) = r {
+            stats.add_up(n);
+        }
         r
     };
     let down = async {
         let r = io::copy(&mut br, &mut aw).await;
         let _ = aw.shutdown().await;
+        if let Ok(n) = r {
+            stats.add_down(n);
+        }
         r
     };
 
-    let (up_result, down_result) = tokio::join!(up, down);
-
-    if let Ok(n) = &up_result {
-        stats.add_up(*n);
-    }
-    if let Ok(n) = &down_result {
-        stats.add_down(*n);
-    }
-
+    tokio::try_join!(up, down)?;
     Ok(())
 }
 
 /// Parse a `host:port` string into its components.
 ///
 /// Handles IPv4 (`1.2.3.4:80`), bracketed IPv6 (`[::1]:80`), and hostnames
-/// (`proxy.example.com:80`). For hostnames, DNS resolution is performed by the
-/// caller (e.g. via [`tokio::net::lookup_host`]).
+/// (`proxy.example.com:80`). The caller (main) requires an IP literal and
+/// rejects hostnames outright — atproxy never resolves DNS names itself.
 pub fn parse_host_port(s: &str) -> Option<(String, u16)> {
     let colon = s.rfind(':')?;
     let host = s[..colon].to_string();
@@ -479,17 +506,127 @@ mod tests {
     #[test]
     fn connect_authority_uses_name_for_faked_destinations() {
         let names = NameMap::new();
-        let fake = names.fake_for("proxy-side.test");
+        let fake = names.fake_for("proxy-side.test").unwrap();
         let dst = SocketAddr::new(fake, 443);
-        assert_eq!(connect_authority(dst, &names), "proxy-side.test:443");
+        assert_eq!(
+            connect_authority(dst, &names),
+            Some("proxy-side.test:443".to_string())
+        );
     }
 
     #[test]
     fn connect_authority_falls_back_to_ip_literals() {
         let names = NameMap::new();
         let v4: SocketAddr = "1.2.3.4:8443".parse().unwrap();
-        assert_eq!(connect_authority(v4, &names), "1.2.3.4:8443");
+        assert_eq!(
+            connect_authority(v4, &names),
+            Some("1.2.3.4:8443".to_string())
+        );
         let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        assert_eq!(connect_authority(v6, &names), "[2001:db8::1]:443");
+        assert_eq!(
+            connect_authority(v6, &names),
+            Some("[2001:db8::1]:443".to_string())
+        );
+    }
+
+    #[test]
+    fn connect_authority_refuses_unsafe_names() {
+        // Defense in depth: even if an unsafe name reached the map, it must
+        // never be interpolated into the CONNECT request line.
+        let names = NameMap::new();
+        let evil: std::net::IpAddr = "127.1.9.9".parse().unwrap();
+        names.force_name("evil\r\nX-Injected: 1", evil);
+        let dst = SocketAddr::new(evil, 443);
+        assert_eq!(connect_authority(dst, &names), None);
+    }
+
+    // ---------- copy_both ----------
+
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// Stream whose reads always fail.
+    struct Boom;
+
+    impl AsyncRead for Boom {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("boom")))
+        }
+    }
+
+    impl AsyncWrite for Boom {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_both_relays_both_directions_and_counts_bytes() {
+        let stats = std::sync::Arc::new(Stats::new());
+        let (c1, c2) = tokio::io::duplex(4096);
+        let (u1, u2) = tokio::io::duplex(4096);
+        let stats_for_task = std::sync::Arc::clone(&stats);
+        let relay = tokio::spawn(async move { copy_both(c2, u2, &stats_for_task).await });
+
+        let (mut c1, mut u1) = (c1, u1);
+        let payload = vec![7u8; 3000];
+        c1.write_all(&payload).await.unwrap();
+        let mut got = vec![0u8; 3000];
+        u1.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        u1.write_all(&payload).await.unwrap();
+        c1.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+
+        // Clean half-close from the upstream side: client can still send.
+        u1.shutdown().await.unwrap();
+        let tail = b"tail";
+        c1.write_all(tail).await.unwrap();
+        let mut tail_got = [0u8; 4];
+        u1.read_exact(&mut tail_got).await.unwrap();
+        assert_eq!(&tail_got, tail);
+        c1.shutdown().await.unwrap();
+
+        relay.await.unwrap().unwrap();
+        assert_eq!(stats.bytes_up_kb(), 2, "3000 + 4 bytes upstream");
+        assert_eq!(stats.bytes_down_kb(), 2, "3000 bytes downstream");
+        assert_eq!(stats.failed(), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_both_propagates_errors_instead_of_swallowing_them() {
+        let stats = Stats::new();
+        let (client, _silent_peer) = tokio::io::duplex(64);
+        let res = copy_both(client, Boom, &stats).await;
+        assert!(res.is_err(), "data-phase errors must not be swallowed");
+    }
+
+    #[tokio::test]
+    async fn copy_both_error_fails_promptly_despite_idle_peer() {
+        // A read error on one side while the other side is idle must return
+        // promptly with Err instead of hanging on the silent side forever.
+        let stats = Stats::new();
+        let (dying, _silent_peer) = tokio::io::duplex(64);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            copy_both(dying, Boom, &stats),
+        )
+        .await;
+        assert!(matches!(res, Ok(Err(_))), "must fail fast on the error");
     }
 }

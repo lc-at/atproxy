@@ -282,6 +282,21 @@ impl Proc {
         self.child.wait().unwrap()
     }
 
+    /// Gracefully stop: SIGTERM, wait briefly, then SIGKILL as a fallback.
+    /// Unlike dropping the guard (which kills outright), this lets atproxy run
+    /// its iptables cleanup — required by tests that assert rule removal.
+    pub fn stop(mut self) {
+        self.send_signal(libc::SIGTERM);
+        for _ in 0..100 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub fn is_running(&self) -> bool {
         Command::new("kill")
             .args(["-0", &self.pid().to_string()])
@@ -299,12 +314,6 @@ impl Drop for Proc {
 
 pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
-}
-
-pub fn iptables_flush() {
-    let _ = Command::new("iptables")
-        .args(["-t", "nat", "-F", "OUTPUT"])
-        .output();
 }
 
 pub fn uid_rules_count(uid: u32) -> u32 {
@@ -338,23 +347,43 @@ pub fn run_as_uid(uid: u32, cmd: &str) -> std::process::Output {
 
 pub fn ensure_test_user(uid: u32) {
     let name = "testapp";
-    if Command::new("id").arg(name).output().is_err() {
-        let _ = Command::new("groupadd")
-            .args(["-g", &uid.to_string(), name])
-            .output();
-        let _ = Command::new("useradd")
-            .args([
-                "-u",
-                &uid.to_string(),
-                "-g",
-                name,
-                "-m",
-                "-s",
-                "/bin/bash",
-                name,
-            ])
-            .output();
+    // `id` exits non-zero for a missing user; a spawn error is not "missing".
+    let user_exists = || {
+        Command::new("id")
+            .arg(name)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if user_exists() {
+        return;
     }
+    // The group may already exist; user creation below verifies the outcome.
+    let _ = Command::new("groupadd")
+        .args(["-g", &uid.to_string(), name])
+        .output();
+    let out = Command::new("useradd")
+        .args([
+            "-u",
+            &uid.to_string(),
+            "-g",
+            name,
+            "-m",
+            "-s",
+            "/bin/bash",
+            name,
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run useradd: {e}"));
+    assert!(
+        out.status.success(),
+        "useradd for {name} (uid {uid}) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        user_exists(),
+        "test user {name} still missing after useradd"
+    );
 }
 
 pub fn add_dummy_ip(ip: &str) {
@@ -369,12 +398,59 @@ pub fn remove_dummy_ip(ip: &str) {
         .output();
 }
 
+/// Check for an executable in PATH without depending on the `which` binary
+/// (absent from slim container images).
 fn which(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(name);
+            std::fs::metadata(&candidate).is_ok_and(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.is_file() && m.permissions().mode() & 0o111 != 0
+            })
+        })
+    })
+}
+
+/// Whether `ip6tables -t nat` works in this environment (kernel NAT support).
+pub fn ip6_nat_available() -> bool {
+    Command::new("ip6tables")
+        .args(["-t", "nat", "-L", "OUTPUT"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Whether the kernel accepts the iptables features atproxy needs (nat rules
+/// with owner match + REDIRECT). Some environments — notably rootless
+/// containers whose kernels refuse netfilter module autoload — cannot do
+/// this at all; root tests skip there instead of failing confusingly.
+pub fn iptables_usable() -> bool {
+    let probe = |args: &[&str]| Command::new("iptables").args(args).output();
+    // Throwaway chain: the probe must never touch real rules.
+    if !probe(&["-t", "nat", "-N", "AtpProbe"]).is_ok_and(|o| o.status.success()) {
+        return false;
+    }
+    let ok = probe(&[
+        "-t",
+        "nat",
+        "-A",
+        "AtpProbe",
+        "-p",
+        "tcp",
+        "-m",
+        "owner",
+        "--uid-owner",
+        "0",
+        "-j",
+        "REDIRECT",
+        "--to-ports",
+        "9999",
+    ])
+    .is_ok_and(|o| o.status.success());
+    let _ = probe(&["-t", "nat", "-F", "AtpProbe"]);
+    let _ = probe(&["-t", "nat", "-X", "AtpProbe"]);
+    ok
 }
 
 /// RAII context that installs mock `iptables`/`ip6tables` scripts in PATH.
@@ -393,6 +469,13 @@ impl MockIptables {
     /// Install mock iptables binaries. Holds MOCK_LOCK for the lifetime of
     /// the returned guard, serializing PATH manipulation across tests.
     pub fn install(uid: u32) -> Self {
+        Self::install_with_failure(uid, "")
+    }
+
+    /// Like [`install`], but any invocation whose arguments contain
+    /// `fail_match` fails with exit 1 (and logs the call first). Pass `""` for
+    /// a mock that always succeeds. Used to test failure/rollback paths.
+    pub fn install_with_failure(uid: u32, fail_match: &str) -> Self {
         let lock = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let pid = std::process::id();
@@ -403,9 +486,17 @@ impl MockIptables {
         let log_display = log_path.display();
 
         // Shell script that logs args and simulates rule listing
+        let fail_clause = if fail_match.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "case \"$*\" in *'{fail_match}'*) echo 'mock: injected failure' >&2; exit 1;; esac\n"
+            )
+        };
         let script = format!(
             "#!/bin/sh\n\
              echo \"$(basename \"$0\") $@\" >> '{log_display}'\n\
+             {fail_clause}\
              if [ \"$1\" = \"-t\" ] && [ \"$2\" = \"nat\" ] && [ \"$3\" = \"-S\" ]; then\n\
                echo '-P OUTPUT ACCEPT'\n\
                echo '-A OUTPUT -p tcp -m owner --uid-owner {uid} -j REDIRECT --to-port 9999'\n\

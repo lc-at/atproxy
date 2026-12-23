@@ -58,30 +58,47 @@ async fn main() {
         e.exit();
     });
 
-    // Resolve UIDs and proxy from positional args.
-    let Some((uids, proxy_str)) = resolve_args(&cli) else {
-        <Cli as clap::CommandFactory>::command()
-            .print_help()
-            .unwrap();
+    // TARGET first: it is required for both run and --clean.
+    let Some(target) = cli.target.as_deref() else {
+        if cli.clean {
+            error!("--clean requires a TARGET (package name, UID, or UID list)");
+        } else {
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+        }
+        std::process::exit(1);
+    };
+    // Resolve UIDs from the TARGET positional (package name, UID, or UID list).
+    // resolve_target logs a specific error on failure.
+    let Some(uids) = resolve::resolve_target(target) else {
         std::process::exit(1);
     };
 
     if cli.clean {
-        for &uid in &uids {
-            let ip4 = Iptables { uid, ipv6: false };
-            let ip6 = Iptables { uid, ipv6: true };
-            ip4.cleanup();
-            if cli.ipv6 {
-                ip6.cleanup();
-            }
+        // PROXY is irrelevant when cleaning; works with TARGET alone.
+        let ok = cleanup_uids(&uids, cli.ipv6);
+        if !ok {
+            error!("some rules could not be removed");
         }
-        return;
+        std::process::exit(if ok { 0 } else { 1 });
     }
 
-    let Some((proxy_host, proxy_port)) = parse_host_port(&proxy_str) else {
+    // Non-clean runs need the upstream proxy address.
+    let Some(proxy_str) = cli.proxy.as_deref() else {
+        error!("missing required argument: PROXY (upstream HTTP proxy address, IP:port)");
+        let _ = <Cli as clap::CommandFactory>::command().print_help();
+        std::process::exit(1);
+    };
+    let Some((proxy_host, proxy_port)) = parse_host_port(proxy_str) else {
         error!("bad proxy address: expected IP:port (e.g. 1.2.3.4:8080 or [::1]:8080)");
         std::process::exit(1);
     };
+
+    // Fail closed: without IPv6 rules, IPv6 traffic would bypass the strict
+    // UDP block and the proxy entirely.
+    if cli.strict && !cli.ipv6 {
+        error!("--strict requires --ipv6: without IPv6 rules, IPv6 traffic would bypass the proxy");
+        std::process::exit(1);
+    }
 
     // Parse the exclude list early so a bad value fails fast.
     let excludes = match ExcludeList::from_strs(cli.exclude.iter().map(String::as_str)) {
@@ -148,19 +165,32 @@ async fn main() {
     //
     // Dual-stack IPv6 sockets: on Linux these accept both v4 and v6 traffic
     // (IPV6_V6ONLY=0), so iptables- and ip6tables-redirected connections
-    // arrive on one port. If the kernel refuses dual-stack (uncommon), fall
-    // back to IPv4-only — IPv6 traffic will then simply not be proxied.
+    // arrive on one port. With `--ipv6` the IPv6 bind is mandatory (an
+    // IPv4-only fallback would leak IPv6 traffic); without it, fall back to
+    // IPv4-only and IPv6 traffic simply is not proxied.
     let listener = match TcpListener::bind(format!("[::]:{}", cli.port)).await {
         Ok(l) => l,
+        Err(e) if cli.ipv6 => {
+            error!(
+                error = %e,
+                port = cli.port,
+                "--ipv6 requested but the IPv6 dual-stack listener failed to bind"
+            );
+            std::process::exit(1);
+        }
         Err(e) => {
             warn!(
                 error = %e,
                 port = cli.port,
                 "failed to bind IPv6 dual-stack listener; falling back to IPv4-only"
             );
-            TcpListener::bind(format!("0.0.0.0:{}", cli.port))
-                .await
-                .expect("bind failed")
+            match TcpListener::bind(format!("0.0.0.0:{}", cli.port)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    error!(error = %e, port = cli.port, "failed to bind listener");
+                    std::process::exit(1);
+                }
+            }
         }
     };
     let listen_port = listener.local_addr().expect("listener address").port();
@@ -168,15 +198,27 @@ async fn main() {
     let dns_sock = if dns_enabled {
         let sock = match tokio::net::UdpSocket::bind(format!("[::]:{}", cli.dns_port)).await {
             Ok(s) => s,
+            Err(e) if cli.ipv6 => {
+                error!(
+                    error = %e,
+                    port = cli.dns_port,
+                    "--ipv6 requested but the IPv6 DNS socket failed to bind"
+                );
+                std::process::exit(1);
+            }
             Err(e) => {
                 warn!(
                     error = %e,
                     port = cli.dns_port,
                     "failed to bind dual-stack DNS socket; falling back to IPv4-only"
                 );
-                tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", cli.dns_port))
-                    .await
-                    .expect("DNS bind failed")
+                match tokio::net::UdpSocket::bind(format!("0.0.0.0:{}", cli.dns_port)).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        error!(error = %e, port = cli.dns_port, "failed to bind DNS socket");
+                        std::process::exit(1);
+                    }
+                }
             }
         };
         if let Err(e) = dns::prepare(&sock) {
@@ -191,15 +233,46 @@ async fn main() {
         .as_ref()
         .map(|s| s.local_addr().expect("DNS address").port());
 
+    // Register signal handlers before any rule exists so shutdown can always
+    // clean up.
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "failed to register SIGTERM handler");
+            std::process::exit(1);
+        }
+    };
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(s) => s,
+        Err(e) => {
+            error!(error = %e, "failed to register SIGINT handler");
+            std::process::exit(1);
+        }
+    };
+
+    // Only UIDs whose rule installation has begun may be cleaned up on a
+    // startup failure; later UIDs may belong to another running instance.
+    let mut applied_uids: Vec<u32> = Vec::with_capacity(uids.len());
     for &uid in &uids {
+        applied_uids.push(uid);
         let ip4 = Iptables { uid, ipv6: false };
         if !ip4.apply(listen_port, &proxy_ip_str, proxy_port_u16) {
-            error!(uid, "failed to apply iptables rules for UID");
-            std::process::exit(1);
+            bail(
+                "failed to apply iptables rules for UID",
+                &applied_uids,
+                cli.ipv6,
+            );
         }
         if cli.ipv6 {
             let ip6 = Iptables { uid, ipv6: true };
             if !ip6.apply(listen_port, &proxy_ip_str, proxy_port_u16) {
+                if cli.strict {
+                    bail(
+                        "failed to apply ip6tables rules (mandatory with --strict)",
+                        &applied_uids,
+                        cli.ipv6,
+                    );
+                }
                 warn!(
                     uid,
                     "IPv6 rules not applied, \
@@ -214,42 +287,75 @@ async fn main() {
             if !ip4.apply_block_udp(&proxy_ip_str, proxy_port_u16) {
                 // User explicitly asked for no unproxied UDP: fail closed
                 // instead of running with the leak open.
-                error!(uid, "failed to install --strict UDP block for UID");
-                std::process::exit(1);
+                bail(
+                    "failed to install --strict UDP block for UID",
+                    &applied_uids,
+                    cli.ipv6,
+                );
             }
             if cli.ipv6 {
                 let ip6 = Iptables { uid, ipv6: true };
-                ip6.apply_block_udp(&proxy_ip_str, proxy_port_u16);
+                if !ip6.apply_block_udp(&proxy_ip_str, proxy_port_u16) {
+                    bail(
+                        "failed to install --strict IPv6 UDP block (mandatory with --strict)",
+                        &applied_uids,
+                        cli.ipv6,
+                    );
+                }
             }
         }
         // --dns / --resolve: intercept the app's DNS. Installed after the
         // --strict DROP on purpose — both are head-inserts, so this way the
         // REDIRECT evaluates first and DNS survives the UDP lockdown.
         if let Some(dns_port) = dns_port {
-            if !ip4.apply_redirect_dns(dns_port) {
-                error!(uid, "failed to install DNS interception rule for UID");
-                std::process::exit(1);
+            if !ip4.apply_dns_interception(dns_port, listen_port) {
+                bail(
+                    "failed to install DNS interception rules for UID",
+                    &applied_uids,
+                    cli.ipv6,
+                );
             }
             if cli.ipv6 {
                 let ip6 = Iptables { uid, ipv6: true };
-                ip6.apply_redirect_dns(dns_port);
+                if !ip6.apply_dns_interception(dns_port, listen_port) {
+                    if cli.strict {
+                        bail(
+                            "failed to install IPv6 DNS interception (mandatory with --strict)",
+                            &applied_uids,
+                            cli.ipv6,
+                        );
+                    }
+                    warn!(
+                        uid,
+                        "IPv6 DNS interception not installed; IPv6 DNS queries bypass the interceptor"
+                    );
+                }
             }
         }
     }
 
-    let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("sigint handler");
+    if dns_enabled && !cli.ipv6 {
+        warn!(
+            "IPv6 is not intercepted without --ipv6: \
+             IPv6 DNS and TCP traffic bypasses the proxy"
+        );
+    }
 
-    if let Some(sock) = dns_sock {
+    // Watch the DNS task so a failure there cannot leave rules behind: the
+    // main loop treats it like a fatal error and shuts down through the
+    // normal cleanup path.
+    let dns_task = dns_sock.map(|sock| {
         let overrides = Arc::clone(&overrides);
         let names = Arc::clone(&names);
-        tokio::spawn(async move {
-            if let Err(e) = dns::serve(sock, overrides, names).await {
-                error!(error = %e, "DNS interceptor stopped");
-                std::process::exit(1);
-            }
-        });
-    }
+        tokio::spawn(async move { dns::serve(sock, overrides, names).await })
+    });
+    let dns_watch = async move {
+        match dns_task {
+            Some(handle) => handle.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(dns_watch);
 
     info!(
         listen_port,
@@ -265,8 +371,7 @@ async fn main() {
         "listening for redirected connections"
     );
 
-    let proxy_addr_v4 = proxy_addr;
-
+    let mut dns_failed = false;
     loop {
         tokio::select! {
             accept_result = listener.accept() => {
@@ -274,9 +379,8 @@ async fn main() {
                     Ok((client, _peer)) => {
                         let stats = stats.clone();
                         let excludes = excludes.clone();
-                        let proxy = proxy_addr_v4;
                         let names = Arc::clone(&names);
-                        tokio::spawn(relay::handle(client, proxy, stats, excludes, names));
+                        tokio::spawn(relay::handle(client, proxy_addr, stats, excludes, names));
                     }
                     Err(e) => {
                         error!(error = %e, "accept error");
@@ -285,6 +389,15 @@ async fn main() {
             }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
+            res = &mut dns_watch => {
+                match res {
+                    Ok(Ok(())) => error!("DNS interceptor stopped unexpectedly"),
+                    Ok(Err(e)) => error!(error = %e, "DNS interceptor stopped"),
+                    Err(e) => error!(error = %e, "DNS task panicked"),
+                }
+                dns_failed = true;
+                break;
+            }
         }
     }
 
@@ -299,27 +412,34 @@ async fn main() {
     );
 
     info!("cleaning iptables rules");
-    for &uid in &uids {
-        let ip4 = Iptables { uid, ipv6: false };
-        let ip6 = Iptables { uid, ipv6: true };
-        ip4.cleanup();
-        if cli.ipv6 {
-            ip6.cleanup();
-        }
+    let mut exit_code = 0;
+    if dns_failed {
+        exit_code = 1;
     }
+    if !cleanup_uids(&uids, cli.ipv6) {
+        error!("failed to remove some iptables rules");
+        exit_code = 1;
+    }
+    std::process::exit(exit_code);
 }
 
-/// Resolve UIDs and proxy address from CLI arguments.
-///
-/// The TARGET positional auto-detects its type:
-/// - Package name (contains `.`) → resolved via `pm list packages -U`
-/// - Single UID (e.g. `10188`)
-/// - Comma-separated UIDs (e.g. `10188,10200`)
-///
-/// Returns `None` if required arguments are missing or resolution fails.
-fn resolve_args(cli: &Cli) -> Option<(Vec<u32>, String)> {
-    let target = cli.target.as_ref()?;
-    let proxy = cli.proxy.as_ref()?;
-    let uids = resolve::resolve_target(target)?;
-    Some((uids, proxy.clone()))
+/// Remove every iptables rule atproxy may have installed for `uids` (IPv6
+/// family included when `ipv6`). Returns `false` if anything failed.
+fn cleanup_uids(uids: &[u32], ipv6: bool) -> bool {
+    let mut ok = true;
+    for &uid in uids {
+        ok &= Iptables { uid, ipv6: false }.cleanup();
+        if ipv6 {
+            ok &= Iptables { uid, ipv6: true }.cleanup();
+        }
+    }
+    ok
+}
+
+/// Startup failure where rule installation may already have begun: log the
+/// reason, remove any rules installed for `uids`, and exit non-zero.
+fn bail(msg: &str, uids: &[u32], ipv6: bool) -> ! {
+    error!("{}", msg);
+    let _ = cleanup_uids(uids, ipv6);
+    std::process::exit(1);
 }

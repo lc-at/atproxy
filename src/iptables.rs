@@ -13,6 +13,8 @@
 use std::process::Command;
 use tracing::{debug, error, info, warn};
 
+use crate::dns::{FAKE_IP_BASE, FAKE_IP_PREFIX};
+
 /// Manages iptables rules for a single UID.
 pub struct Iptables {
     pub uid: u32,
@@ -39,17 +41,13 @@ impl Iptables {
         let cmd = self.cmd_name();
         let arg_refs: Vec<&str> = args.into_iter().collect();
         debug!(command = cmd, args = ?arg_refs, "executing iptables command");
-        let status = Command::new(cmd)
-            .args(&arg_refs)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        match status {
-            Ok(s) if s.success() => true,
-            Ok(s) => {
+        match Command::new(cmd).args(&arg_refs).output() {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
                 warn!(
                     command = cmd,
-                    exit_code = s.code().unwrap_or(-1),
+                    exit_code = o.status.code().unwrap_or(-1),
+                    stderr = %trim_output(&o.stderr),
                     "iptables command failed"
                 );
                 false
@@ -71,8 +69,10 @@ impl Iptables {
     /// REDIRECT rule still applies, and the worst case is a brief redirect
     /// loop that the OS rejects at connect time.
     ///
-    /// Returns `true` if the main REDIRECT rule was applied successfully,
-    /// `false` otherwise (e.g. ip6tables nat table not available).
+    /// Returns `true` only when the main REDIRECT and both required exemption
+    /// rules were applied. On failure, any rules already installed for this
+    /// UID are removed before returning `false` (e.g. ip6tables nat table not
+    /// available).
     pub fn apply(&self, listen_port: u16, proxy_ip: &str, proxy_port: u16) -> bool {
         let uid_s = self.uid.to_string();
         let port_s = listen_port.to_string();
@@ -111,9 +111,11 @@ impl Iptables {
         // when the proxy address family matches this iptables instance.
         // Trying to add `-d ::1` to iptables (v4) or `-d 1.2.3.4` to
         // ip6tables would either fail silently or install a useless rule.
+        // When the family matches, the exemption is mandatory: without it the
+        // proxy connection itself would be redirected (infinite loop).
         if let Some(proxy_str) = self.family_matched_proxy(proxy_ip) {
             let pp = proxy_port.to_string();
-            self.run(&[
+            if !self.run(&[
                 "-t",
                 "nat",
                 "-I",
@@ -131,11 +133,19 @@ impl Iptables {
                 &pp,
                 "-j",
                 "RETURN",
-            ]);
+            ]) {
+                warn!(
+                    uid = self.uid,
+                    "failed to install direct-to-proxy exemption"
+                );
+                self.cleanup();
+                return false;
+            }
         }
 
-        // Exempt loopback connections.
-        self.run(&[
+        // Exempt loopback connections. Mandatory too: without it the app's
+        // loopback traffic would be redirected (and could loop).
+        if !self.run(&[
             "-t",
             "nat",
             "-I",
@@ -151,7 +161,11 @@ impl Iptables {
             lo,
             "-j",
             "RETURN",
-        ]);
+        ]) {
+            warn!(uid = self.uid, "failed to install loopback exemption");
+            self.cleanup();
+            return false;
+        }
 
         info!(
             uid = self.uid,
@@ -225,10 +239,19 @@ impl Iptables {
         drop_ok
     }
 
-    /// REDIRECT every UDP port-53 packet from this UID to the local DNS
-    /// interceptor port. This is how `--dns` / `--resolve` see and answer the
-    /// app's DNS: the kernel rewrites the destination to atproxy's listener
-    /// while `IP_RECVORIGDSTADDR` still reveals which server the app asked.
+    /// Install the DNS-interception rules for this UID:
+    ///
+    /// 1. REDIRECT every UDP port-53 packet to the local DNS interceptor
+    ///    port. This is how `--dns` / `--resolve` see and answer the app's
+    ///    DNS: the kernel rewrites the destination to atproxy's listener
+    ///    while `IP_RECVORIGDSTADDR` still reveals which server the app asked.
+    /// 2. REDIRECT this UID's TCP to the fake-IP range (127.1.0.0/16, handed
+    ///    out by `dns::NameMap`) to the TCP listener. That range sits inside
+    ///    the loopback RETURN exemption from [`apply()`], so without this
+    ///    rule the connections produced by the fake-IP DNS answers would
+    ///    bypass the proxy entirely. IPv4 only — fake IPs are v4 (AAAA gets
+    ///    NODATA). It is head-inserted, so it evaluates before the loopback
+    ///    RETURN.
     ///
     /// Ordering under `--strict` is structural, not insertion-dependent: the
     /// strict UDP DROP lives in the *filter* OUTPUT chain and REDIRECT is a
@@ -236,10 +259,15 @@ impl Iptables {
     /// filter OUTPUT. Redirected queries therefore reach the DROP already
     /// DNATed to loopback and pass its RETURN while every other UDP drops.
     ///
-    /// Returns `true` when the rule was installed.
-    pub fn apply_redirect_dns(&self, dns_port: u16) -> bool {
-        let cmd = dns_redirect_command(self.uid, dns_port);
-        let ok = self.run_strs(&cmd);
+    /// Returns `true` when all rules were installed. On failure the caller must
+    /// roll back whatever it still owns: this function deliberately does not
+    /// clean up, because an IPv6 DNS failure in non-strict mode must leave the
+    /// already-installed IPv6 TCP rules in place.
+    pub fn apply_dns_interception(&self, dns_port: u16, listen_port: u16) -> bool {
+        // ponytail: IPv6 gets no fake-range rule because fake IPs are v4-only.
+        // If a fake IPv6 range is ever added, gate the second rule on it here.
+        let ok = self.run_strs(&dns_redirect_command(self.uid, dns_port))
+            && (self.ipv6 || self.run_strs(&fake_range_redirect_command(self.uid, listen_port)));
         if ok {
             info!(
                 uid = self.uid,
@@ -266,16 +294,35 @@ impl Iptables {
     }
 
     /// Remove all iptables rules matching this UID from the nat and filter
-    /// OUTPUT chains.
-    pub fn cleanup(&self) {
+    /// OUTPUT chains. Returns `false` when any listing or delete command
+    /// failed — the caller can then report failure instead of pretending the
+    /// cleanup succeeded.
+    pub fn cleanup(&self) -> bool {
         let cmd = self.cmd_name();
+        let mut ok = true;
         let mut removed = 0u32;
 
         for table in ["nat", "filter"] {
-            let Ok(output) = Command::new(cmd)
+            let output = match Command::new(cmd)
                 .args(["-t", table, "-S", "OUTPUT"])
                 .output()
-            else {
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    ok = false;
+                    error!(command = cmd, table, error = %e, "failed to run iptables listing");
+                    continue;
+                }
+            };
+            if !output.status.success() {
+                ok = false;
+                warn!(
+                    command = cmd,
+                    table,
+                    exit_code = output.status.code().unwrap_or(-1),
+                    stderr = %trim_output(&output.stderr),
+                    "failed to list iptables rules"
+                );
                 continue;
             };
 
@@ -291,19 +338,27 @@ impl Iptables {
                 let mut args: Vec<&str> = vec!["-t", table];
                 args.extend(delete_rule.split_whitespace());
                 debug!(command = cmd, args = ?args, "removing iptables rule");
-                let status = Command::new(cmd)
-                    .args(&args)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                if status.is_ok_and(|s| s.success()) {
-                    removed += 1;
-                } else {
-                    warn!(
-                        command = cmd,
-                        rule = delete_rule.as_str(),
-                        "failed to remove iptables rule"
-                    );
+                match Command::new(cmd).args(&args).output() {
+                    Ok(o) if o.status.success() => removed += 1,
+                    Ok(o) => {
+                        ok = false;
+                        warn!(
+                            command = cmd,
+                            rule = delete_rule.as_str(),
+                            exit_code = o.status.code().unwrap_or(-1),
+                            stderr = %trim_output(&o.stderr),
+                            "failed to remove iptables rule"
+                        );
+                    }
+                    Err(e) => {
+                        ok = false;
+                        warn!(
+                            command = cmd,
+                            rule = delete_rule.as_str(),
+                            error = %e,
+                            "failed to run iptables delete"
+                        );
+                    }
                 }
             }
         }
@@ -316,6 +371,7 @@ impl Iptables {
                 "cleaned iptables rules"
             );
         }
+        ok
     }
 }
 
@@ -442,6 +498,51 @@ fn dns_redirect_command(uid: u32, dns_port: u16) -> Vec<String> {
         dns_port.to_string(),
     ]
     .to_vec()
+}
+
+/// Build the `iptables` argument vector that REDIRECTs this UID's TCP to the
+/// fake-IP range (shared `dns::FAKE_IP_BASE` / prefix, handed out by
+/// `dns::NameMap`) to the TCP listener. Without it, fake-IP connections hit
+/// the loopback RETURN from
+/// [`Iptables::apply`] and bypass the proxy entirely. IPv4-only: fake IPs are
+/// v4 (AAAA answers are NODATA).
+fn fake_range_redirect_command(uid: u32, listen_port: u16) -> Vec<String> {
+    [
+        "-t".to_string(),
+        "nat".to_string(),
+        "-I".to_string(),
+        "OUTPUT".to_string(),
+        "1".to_string(),
+        "-p".to_string(),
+        "tcp".to_string(),
+        "-m".to_string(),
+        "owner".to_string(),
+        "--uid-owner".to_string(),
+        uid.to_string(),
+        "-d".to_string(),
+        format!("{FAKE_IP_BASE}/{FAKE_IP_PREFIX}"),
+        "-j".to_string(),
+        "REDIRECT".to_string(),
+        "--to-ports".to_string(),
+        listen_port.to_string(),
+    ]
+    .to_vec()
+}
+
+/// Short, log-friendly excerpt of a child process's stderr.
+fn trim_output(stderr: &[u8]) -> String {
+    const MAX: usize = 4096;
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.len() > MAX {
+        let mut end = MAX;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &trimmed[..end])
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Return `true` iff `line` is an iptables rule whose `--uid-owner` argument
@@ -648,5 +749,23 @@ mod tests {
         assert!(cmd.contains("--uid-owner 10188"));
         assert!(cmd.contains("--dport 53"));
         assert!(cmd.ends_with("-j REDIRECT --to-ports 5280"), "got: {cmd}");
+    }
+
+    #[test]
+    fn fake_range_redirect_command_targets_uid_tcp_fake_range() {
+        let cmd = join(&fake_range_redirect_command(10188, 15280));
+        assert!(cmd.starts_with("-t nat -I OUTPUT 1"), "got: {cmd}");
+        assert!(cmd.contains("-p tcp"));
+        assert!(cmd.contains("--uid-owner 10188"));
+        assert!(cmd.contains("-d 127.1.0.0/16"), "got: {cmd}");
+        assert!(cmd.ends_with("-j REDIRECT --to-ports 15280"), "got: {cmd}");
+    }
+
+    #[test]
+    fn trim_output_caps_and_trims_stderr() {
+        assert_eq!(trim_output(b"  boom\n"), "boom");
+        let long = "x".repeat(5000);
+        let out = trim_output(long.as_bytes());
+        assert!(out.chars().count() > 4000 && out.chars().count() <= 4100);
     }
 }
