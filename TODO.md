@@ -622,6 +622,14 @@ All items below were run while implementing the tasks:
 
 ## Coverage / verification gaps (do not expand scope without evidence)
 
+- Non-address DNS relay (TXT/MX) cannot recover the app's resolver on
+  upstream Linux: the `IP_ORIGDSTADDR` cmsg is built from the post-DNAT
+  headers (`ip_sockglue.c`), so REDIRECTed UDP reports atproxy's listener.
+  atproxy now rejects such values (previously a silent self-forward loop)
+  and answers SERVFAIL. Upgrade path if TXT relay is needed on a target:
+  recover the pre-NAT tuple from the conntrack table (netlink or
+  /proc/net/nf_conntrack); not scheduled without evidence Android's kernel
+  exposes it.
 - IPv4-mapped IPv6 original destinations have not been runtime-verified in this static
   review. The default listener is dual-stack. The existing root exclude test should be
   run after the harness is repaired; if IPv4 traffic arrives as `::ffff:a.b.c.d`,

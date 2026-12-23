@@ -38,7 +38,10 @@ Features and limitations
     AAAA gets NODATA, and the upstream proxy resolves the name inside
     CONNECT. --resolve pins NAME=IP (traffic to it still goes through the
     upstream proxy unless the IP is in --exclude). Non-address DNS types
-    are relayed to the app's resolver verbatim.
+    are relayed to the app's resolver verbatim when the kernel exposes the
+    pre-NAT destination in the orig-dst cmsg; upstream Linux reports only
+    the post-NAT address for redirected UDP, in which case those queries
+    get SERVFAIL (still exactly one answer, never a hang or a loop).
   - No upstream proxy authentication support.
   - IPv6 is opt-in via --ipv6; without it only IPv4 is proxied.
   - Runs as root and binds its listeners on all interfaces.

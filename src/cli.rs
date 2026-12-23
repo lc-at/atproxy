@@ -75,9 +75,10 @@ pub struct Cli {
     /// the name in its own DNS view — NXDOMAIN on the device can no longer
     /// kill a request before it is sent. `--resolve` pins a name to a real IP
     /// instead. Non-address qtypes (TXT, MX, ...) can't be offloaded and are
-    /// relayed to the app's DNS server verbatim; every request gets exactly
-    /// one answer (upstream timeout yields SERVFAIL). Implied by `--strict`
-    /// and by `--resolve`.
+    /// relayed to the app's DNS server verbatim when the kernel reports its
+    /// pre-NAT address — upstream Linux reports only the post-NAT address for
+    /// redirected UDP, which leaves SERVFAIL as the answer. Every request gets
+    /// exactly one answer. Implied by `--strict` and by `--resolve`.
     #[arg(long)]
     pub dns: bool,
 

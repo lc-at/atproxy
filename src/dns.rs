@@ -12,7 +12,11 @@
 //! 2. Otherwise the query is relayed verbatim to the DNS server the app
 //!    asked (recovered from the REDIRECT via `IP_RECVORIGDSTADDR`) and the
 //!    response is relayed back byte-for-byte — NXDOMAIN and every other rcode
-//!    included, never swallowed.
+//!    included, never swallowed. Caveat: upstream Linux builds that cmsg from
+//!    the post-DNAT headers (`ip_hdr`/`udp_hdr`), so for REDIRECTed UDP it
+//!    reports atproxy's own listener instead of the app's resolver. Such
+//!    values are rejected (they would loop the query back into this socket);
+//!    the query then falls into step 3.
 //! 3. Upstream timeout / no original destination → SERVFAIL, so the app gets
 //!    an answer instead of hanging and retransmitting.
 //!
