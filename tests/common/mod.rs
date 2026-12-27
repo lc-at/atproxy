@@ -16,11 +16,15 @@ use tokio::task::JoinHandle;
 /// Global lock to serialize tests that manipulate PATH for mock iptables.
 static MOCK_LOCK: Mutex<()> = Mutex::new(());
 
-/// Echo server: reads from client, writes the same bytes back.
-pub async fn echo_server(port: u16) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
+/// Echo server on all IPv4 addresses, including dummy ones added to `lo`.
+pub async fn echo_server(port: u16) -> JoinHandle<()> {
+    echo_server_on(&format!("0.0.0.0:{port}")).await
+}
+
+/// Echo server on `addr`: writes received bytes back.
+pub async fn echo_server_on(addr: &str) -> JoinHandle<()> {
+    let listener = TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
         loop {
             if let Ok((sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
@@ -29,47 +33,13 @@ pub async fn echo_server(port: u16) -> (SocketAddr, JoinHandle<()>) {
                 });
             }
         }
-    });
-    (addr, handle)
+    })
 }
 
-/// Like [`echo_server`] but binds to `0.0.0.0`, so it accepts connections
-/// to any of the machine's IPs (including dummy IPs added to `lo`).
-#[allow(dead_code)]
-pub async fn echo_server_any(port: u16) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            if let Ok((sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (mut r, mut w) = io::split(sock);
-                    let _ = io::copy(&mut r, &mut w).await;
-                });
-            }
-        }
-    });
-    (addr, handle)
-}
-
-/// CONNECT proxy: parses CONNECT requests, connects to origin, relays.
-pub async fn connect_proxy(port: u16) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            if let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(async move { if let Err(_e) = proxy_session(client).await {} });
-            }
-        }
-    });
-    (addr, handle)
-}
-
-/// Variant of [`connect_proxy`] that exposes the number of CONNECT sessions
+/// CONNECT proxy: parses CONNECT requests, connects to origin, relays. Exposes the number of CONNECT sessions
 /// it accepted. The shared counter is incremented the moment a CONNECT line
 /// is parsed — so the caller can assert whether the proxy was contacted.
-pub async fn connect_proxy_counted(
+pub async fn connect_proxy(
     port: u16,
 ) -> (
     SocketAddr,
@@ -84,16 +54,14 @@ pub async fn connect_proxy_counted(
         loop {
             if let Ok((client, _)) = listener.accept().await {
                 let c = counter_for_task.clone();
-                tokio::spawn(
-                    async move { if let Err(_e) = proxy_session_counted(client, c).await {} },
-                );
+                tokio::spawn(async move { if let Err(_e) = proxy_session(client, c).await {} });
             }
         }
     });
     (addr, counter, handle)
 }
 
-async fn proxy_session_counted(
+async fn proxy_session(
     mut client: TcpStream,
     counter: Arc<std::sync::atomic::AtomicU32>,
 ) -> io::Result<()> {
@@ -156,95 +124,22 @@ async fn proxy_session_counted(
     Ok(())
 }
 
-async fn proxy_session(mut client: TcpStream) -> io::Result<()> {
-    let mut buf = vec![0u8; 4096];
-    let mut total = 0;
-    loop {
-        if total >= buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request too large",
-            ));
-        }
-        let n = client.read(&mut buf[total..]).await?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
-        }
-        total += n;
-        if total >= 4 && &buf[total - 4..total] == b"\r\n\r\n" {
-            break;
-        }
-    }
-
-    let req = String::from_utf8_lossy(&buf[..total]);
-    let target = req
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("CONNECT "))
-        .and_then(|l| l.split_once(' '))
-        .map(|(t, _)| t)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad CONNECT"))?;
-
-    let (host, port_s) = target
-        .rsplit_once(':')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad target"))?;
-    let port: u16 = port_s
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad port"))?;
-
-    let origin = TcpStream::connect((host, port)).await?;
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
-
-    let (mut cr, mut cw) = io::split(client);
-    let (mut or_, mut ow) = io::split(origin);
-    let up = async {
-        let r = io::copy(&mut cr, &mut ow).await;
-        let _ = ow.shutdown().await;
-        r
-    };
-    let down = async {
-        let r = io::copy(&mut or_, &mut cw).await;
-        let _ = cw.shutdown().await;
-        r
-    };
-    let _ = tokio::join!(up, down);
-    Ok(())
-}
-
-/// Chunked server: sends CHUNK1:CHUNK2:CHUNK3 with delays.
-pub async fn chunked_server(port: u16) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut drain = [0u8; 256];
-                    let _ = sock.read(&mut drain).await;
-                    let _ = sock.write_all(b"CHUNK1:").await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let _ = sock.write_all(b"CHUNK2:").await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let _ = sock.write_all(b"CHUNK3").await;
-                });
-            }
-        }
-    });
-    (addr, handle)
-}
-
-/// Poll until a TCP port is accepting connections.
+/// Wait until atproxy serves on `port`. The socket is bound before the
+/// iptables rules are installed, so a successful connect is not enough:
+/// atproxy closes direct connections once it is fully up.
 pub async fn wait_for_port(port: u16) -> bool {
-    for _ in 0..30 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+    let serving = async {
+        loop {
+            if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)).await {
+                let _ = sock.read(&mut [0u8; 1]).await;
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            return true;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
+    };
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .is_ok()
 }
 
 /// RAII guard for a spawned subprocess. Kills on drop.
@@ -263,10 +158,6 @@ impl Proc {
             .spawn()
             .unwrap_or_else(|e| panic!("failed to spawn {bin}: {e}"));
         Self { child }
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     pub fn kill(&mut self) {
@@ -297,14 +188,6 @@ impl Proc {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-
-    pub fn is_running(&self) -> bool {
-        Command::new("kill")
-            .args(["-0", &self.pid().to_string()])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
     }
 }
 
@@ -403,15 +286,19 @@ pub fn ensure_test_user(uid: u32) {
     );
 }
 
+fn host_cidr(ip: &str) -> String {
+    format!("{ip}/{}", if ip.contains(':') { 128 } else { 32 })
+}
+
 pub fn add_dummy_ip(ip: &str) {
     let _ = Command::new("ip")
-        .args(["addr", "add", &format!("{}/32", ip), "dev", "lo"])
+        .args(["addr", "add", &host_cidr(ip), "dev", "lo"])
         .output();
 }
 
 pub fn remove_dummy_ip(ip: &str) {
     let _ = Command::new("ip")
-        .args(["addr", "del", &format!("{}/32", ip), "dev", "lo"])
+        .args(["addr", "del", &host_cidr(ip), "dev", "lo"])
         .output();
 }
 
@@ -427,6 +314,11 @@ fn which(name: &str) -> bool {
             })
         })
     })
+}
+
+/// Whether the environment has an IPv6 stack.
+pub fn ipv6_available() -> bool {
+    std::net::UdpSocket::bind("[::1]:0").is_ok()
 }
 
 /// Whether `ip6tables -t nat` works in this environment (kernel NAT support).
@@ -559,15 +451,6 @@ impl MockIptables {
                 let (cmd, args) = line.split_once(' ')?;
                 Some((cmd.to_string(), args.to_string()))
             })
-            .collect()
-    }
-
-    /// Read raw log lines.
-    pub fn raw_calls(&self) -> Vec<String> {
-        fs::read_to_string(&self.log_path)
-            .unwrap_or_default()
-            .lines()
-            .map(String::from)
             .collect()
     }
 }

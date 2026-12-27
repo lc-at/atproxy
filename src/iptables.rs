@@ -1,532 +1,189 @@
 // SPDX-License-Identifier: MIT
-//! iptables rule management for per-UID OUTPUT REDIRECT.
+//! Per-UID iptables rules.
 //!
-//! Applies and cleans up `nat/OUTPUT` rules that redirect TCP connections
-//! from a specific UID to the local transparent-proxy listener, while
-//! exempting loopback and direct-to-proxy traffic.
+//! Every rule carries `--uid-owner UID`, which is also how
+//! [`cleanup`](Iptables::cleanup) finds it again. Rules are inserted at the
+//! head of the built-in OUTPUT chains, so the last one inserted is evaluated
+//! first. The rule builders are pure functions returning rules in insertion
+//! order.
 //!
-//! **IPv6 note:** `ip6tables -t nat` requires kernel ≥3.7 with
-//! `CONFIG_IP6_NF_NAT` enabled. Many Android kernels lack this module.
-//! [`apply()`] returns `false` if the rules could not be applied, allowing
-//! the caller to warn the user.
+//! nat OUTPUT runs before filter OUTPUT: redirected packets already carry a
+//! loopback destination when the filter rules see them, and all blocking rules
+//! here exempt loopback.
+//!
+//! `ip6tables -t nat` needs `CONFIG_IP6_NF_NAT`, which many Android kernels
+//! lack. For those, [`Iptables::block_tcp`] rejects the traffic instead
+//! so that apps fall back to IPv4 rather than bypassing the proxy.
 
-use std::process::Command;
-use tracing::{debug, error, info, warn};
+use std::net::SocketAddr;
+use std::process::{Command, Output};
+use std::time::Duration;
+use tracing::{debug, info, warn};
 
-use crate::dns::{FAKE_IP_BASE, FAKE_IP_PREFIX};
+/// How often to retry while another process (typically Android's netd) holds
+/// the xtables lock. `iptables -w` would do this too, but old builds lack it.
+const LOCK_RETRIES: u32 = 20;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Manages iptables rules for a single UID.
+/// iptables rules of a single UID in a single address family.
+#[derive(Clone, Copy)]
 pub struct Iptables {
     pub uid: u32,
     pub ipv6: bool,
 }
 
 impl Iptables {
-    fn cmd_name(&self) -> &'static str {
+    fn cmd_name(self) -> &'static str {
         if self.ipv6 { "ip6tables" } else { "iptables" }
     }
 
-    /// Execute an iptables command. Returns `true` on success.
-    fn run(&self, args: &[&str]) -> bool {
-        self.exec(args.iter().copied())
+    fn loopback(self) -> &'static str {
+        if self.ipv6 { "::1/128" } else { "127.0.0.0/8" }
     }
 
-    /// Execute an iptables command with owned `String` arguments.
-    fn run_strs(&self, args: &[String]) -> bool {
-        self.exec(args.iter().map(String::as_str))
-    }
-
-    /// Shared executor over borrowed `&str` args.
-    fn exec<'a>(&self, args: impl IntoIterator<Item = &'a str>) -> bool {
+    /// Run iptables with whitespace-separated `args`. `Err` describes why the
+    /// command could not be run or did not succeed.
+    fn exec(self, args: &str) -> Result<Output, String> {
         let cmd = self.cmd_name();
-        let arg_refs: Vec<&str> = args.into_iter().collect();
-        debug!(command = cmd, args = ?arg_refs, "executing iptables command");
-        match Command::new(cmd).args(&arg_refs).output() {
-            Ok(o) if o.status.success() => true,
-            Ok(o) => {
-                warn!(
-                    command = cmd,
-                    exit_code = o.status.code().unwrap_or(-1),
-                    stderr = %trim_output(&o.stderr),
-                    "iptables command failed"
-                );
-                false
+        debug!(command = cmd, args, "executing iptables command");
+        let mut attempt = 0;
+        loop {
+            let output = Command::new(cmd)
+                .args(args.split_whitespace())
+                .output()
+                .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+            if output.status.success() {
+                return Ok(output);
             }
-            Err(e) => {
-                error!(command = cmd, error = %e, "iptables exec failed");
+            let stderr = trim_output(&output.stderr);
+            if stderr.contains("xtables lock") && attempt < LOCK_RETRIES {
+                attempt += 1;
+                std::thread::sleep(LOCK_RETRY_DELAY);
+                continue;
+            }
+            return Err(format!("{cmd} {args}: {}: {stderr}", output.status));
+        }
+    }
+
+    /// Install one rule; failures are logged.
+    fn install(self, rule: &str) -> bool {
+        match self.exec(rule) {
+            Ok(_) => true,
+            Err(error) => {
+                warn!(error, "failed to install rule");
                 false
             }
         }
     }
 
-    /// Apply iptables rules: REDIRECT the UID's TCP traffic to `listen_port`,
-    /// with RETURN exemptions for loopback and direct-to-proxy connections.
+    /// Redirect the UID's TCP traffic to `listen_port`, except loopback and
+    /// direct connections to the upstream proxy.
     ///
-    /// `proxy_ip` should be the stringified form of the upstream proxy's IP
-    /// (IPv4 or IPv6). The direct-to-proxy RETURN rule is only installed when
-    /// the address family matches this iptables instance (v4 ip vs iptables,
-    /// v6 ip vs ip6tables); cross-family entries are silently skipped — the
-    /// REDIRECT rule still applies, and the worst case is a brief redirect
-    /// loop that the OS rejects at connect time.
-    ///
-    /// Returns `true` only when the main REDIRECT and both required exemption
-    /// rules were applied. On failure, any rules already installed for this
-    /// UID are removed before returning `false` (e.g. ip6tables nat table not
-    /// available).
-    pub fn apply(&self, listen_port: u16, proxy_ip: &str, proxy_port: u16) -> bool {
-        let uid_s = self.uid.to_string();
-        let port_s = listen_port.to_string();
-        let lo = if self.ipv6 { "::1/128" } else { "127.0.0.0/8" };
-
-        // Main REDIRECT rule, this is the critical one.
-        if !self.run(&[
-            "-t",
-            "nat",
-            "-I",
-            "OUTPUT",
-            "1",
-            "-p",
-            "tcp",
-            "-m",
-            "owner",
-            "--uid-owner",
-            &uid_s,
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &port_s,
-        ]) {
-            if self.ipv6 {
-                warn!(
-                    uid = self.uid,
-                    "ip6tables nat table not available, \
-                     kernel may lack CONFIG_IP6_NF_NAT. \
-                     IPv6 traffic will NOT be proxied."
-                );
-            }
-            return false;
-        }
-
-        // Exempt direct-to-proxy connections (avoid redirect loop), but only
-        // when the proxy address family matches this iptables instance.
-        // Trying to add `-d ::1` to iptables (v4) or `-d 1.2.3.4` to
-        // ip6tables would either fail silently or install a useless rule.
-        // When the family matches, the exemption is mandatory: without it the
-        // proxy connection itself would be redirected (infinite loop).
-        if let Some(proxy_str) = self.family_matched_proxy(proxy_ip) {
-            let pp = proxy_port.to_string();
-            if !self.run(&[
-                "-t",
-                "nat",
-                "-I",
-                "OUTPUT",
-                "1",
-                "-p",
-                "tcp",
-                "-m",
-                "owner",
-                "--uid-owner",
-                &uid_s,
-                "-d",
-                proxy_str,
-                "--dport",
-                &pp,
-                "-j",
-                "RETURN",
-            ]) {
-                warn!(
-                    uid = self.uid,
-                    "failed to install direct-to-proxy exemption"
-                );
-                self.cleanup();
-                return false;
-            }
-        }
-
-        // Exempt loopback connections. Mandatory too: without it the app's
-        // loopback traffic would be redirected (and could loop).
-        if !self.run(&[
-            "-t",
-            "nat",
-            "-I",
-            "OUTPUT",
-            "1",
-            "-p",
-            "tcp",
-            "-m",
-            "owner",
-            "--uid-owner",
-            &uid_s,
-            "-d",
-            lo,
-            "-j",
-            "RETURN",
-        ]) {
-            warn!(uid = self.uid, "failed to install loopback exemption");
+    /// All or nothing: on failure, the rules of this UID and family are
+    /// removed again and `false` is returned.
+    pub fn redirect_tcp(self, listen_port: u16, proxy: SocketAddr) -> bool {
+        let ok = self
+            .tcp_rules(listen_port, proxy)
+            .iter()
+            .all(|rule| self.install(rule));
+        if !ok {
             self.cleanup();
-            return false;
-        }
-
-        info!(
-            uid = self.uid,
-            listen_port,
-            ipv6 = self.ipv6,
-            "iptables rules applied"
-        );
-        true
-    }
-
-    /// Install rules that DROP every UDP packet from this UID whose
-    /// destination is neither loopback nor the family-matching upstream proxy
-    /// address.
-    ///
-    /// atproxy relays only TCP, so without this a target app can simply send
-    /// outbound UDP (DNS, QUIC, raw UDP tunnels) that sails straight around the
-    /// inspection proxy — that is the "leak through unproxied UDP connections"
-    /// that `--strict` is meant to close. The rules live in the **filter**
-    /// OUTPUT chain (DROP is a filtering action; legacy iptables refuses it in
-    /// nat: "The nat table is not intended for filtering"):
-    ///
-    /// ```text
-    /// RETURN  -p udp --uid-owner UID -d <loopback>        # local chatter ok
-    /// RETURN  -p udp --uid-owner UID -d PROXY --dport PP  # can reach proxy
-    /// DROP    -p udp --uid-owner UID                      # everything else
-    /// ```
-    ///
-    /// The loopback RETURN doubles as the DNS exemption: the nat OUTPUT
-    /// REDIRECT for DNS runs *before* filter OUTPUT, so redirected queries
-    /// already carry a loopback destination here and pass while every other
-    /// UDP drops. (filter OUTPUT also sees every packet, unlike nat's
-    /// first-packet-only traversal.)
-    ///
-    /// Each `-I OUTPUT 1` insert puts its rule *ahead* of the existing head of
-    /// the chain, so effective (top-down) evaluation order is the reverse of
-    /// insertion order. To end up with loopback-RETURN → proxy-RETURN → DROP
-    /// evaluated top-to-bottom, the rules are inserted in reverse order: DROP
-    /// first, then the (family-matching) proxy RETURN, then the loopback
-    /// RETURN ([`strict_udp_commands`] returns them in that insertion order).
-    /// Cleanup is automatic: [`cleanup()`](Self::cleanup) removes every rule
-    /// carrying this `--uid-owner`, regardless of table or protocol.
-    ///
-    /// Returns `true` when the UDP DROP rule (the load-bearing one) was
-    /// installed. The RETURN exemptions are best-effort and may individually
-    /// fail without failing the request.
-    pub fn apply_block_udp(&self, proxy_ip: &str, proxy_port: u16) -> bool {
-        let commands = strict_udp_commands(self.ipv6, self.uid, proxy_ip, proxy_port);
-        // Install in returned (insertion) order. The command whose final token
-        // is `DROP` is the load-bearing one; the exemptions are best-effort.
-        let mut drop_ok = false;
-        for cmd in &commands {
-            let executed = self.run_strs(cmd);
-            if cmd.last().is_some_and(|last| last == "DROP") {
-                drop_ok = executed;
-            }
-        }
-
-        if drop_ok {
-            info!(
-                uid = self.uid,
-                ipv6 = self.ipv6,
-                "strict mode: outbound UDP blocked for UID"
-            );
-        } else {
-            warn!(
-                uid = self.uid,
-                ipv6 = self.ipv6,
-                "failed to block outbound UDP (--strict)"
-            );
-        }
-        drop_ok
-    }
-
-    /// Install the DNS-interception rules for this UID:
-    ///
-    /// 1. REDIRECT every UDP port-53 packet to the local DNS interceptor
-    ///    port. This is how `--dns` / `--resolve` see and answer the app's
-    ///    DNS: the kernel rewrites the destination to atproxy's listener
-    ///    while `IP_RECVORIGDSTADDR` still reveals which server the app asked.
-    /// 2. REDIRECT this UID's TCP to the fake-IP range (127.1.0.0/16, handed
-    ///    out by `dns::NameMap`) to the TCP listener. That range sits inside
-    ///    the loopback RETURN exemption from [`apply()`], so without this
-    ///    rule the connections produced by the fake-IP DNS answers would
-    ///    bypass the proxy entirely. IPv4 only — fake IPs are v4 (AAAA gets
-    ///    NODATA). It is head-inserted, so it evaluates before the loopback
-    ///    RETURN.
-    ///
-    /// Ordering under `--strict` is structural, not insertion-dependent: the
-    /// strict UDP DROP lives in the *filter* OUTPUT chain and REDIRECT is a
-    /// nat action, and locally generated packets traverse nat OUTPUT before
-    /// filter OUTPUT. Redirected queries therefore reach the DROP already
-    /// DNATed to loopback and pass its RETURN while every other UDP drops.
-    ///
-    /// Returns `true` when all rules were installed. On failure the caller must
-    /// roll back whatever it still owns: this function deliberately does not
-    /// clean up, because an IPv6 DNS failure in non-strict mode must leave the
-    /// already-installed IPv6 TCP rules in place.
-    pub fn apply_dns_interception(&self, dns_port: u16, listen_port: u16) -> bool {
-        // ponytail: IPv6 gets no fake-range rule because fake IPs are v4-only.
-        // If a fake IPv6 range is ever added, gate the second rule on it here.
-        let ok = self.run_strs(&dns_redirect_command(self.uid, dns_port))
-            && (self.ipv6 || self.run_strs(&fake_range_redirect_command(self.uid, listen_port)));
-        if ok {
-            info!(
-                uid = self.uid,
-                ipv6 = self.ipv6,
-                dns_port,
-                "DNS interception active for UID"
-            );
-        } else {
-            warn!(
-                uid = self.uid,
-                ipv6 = self.ipv6,
-                dns_port,
-                "failed to redirect DNS (--dns)"
-            );
         }
         ok
     }
 
-    /// Return the proxy IP string for the `-d` argument iff its address family
-    /// matches this iptables instance. Empty / unspecified IPs are filtered
-    /// out as before.
-    fn family_matched_proxy<'a>(&self, proxy_ip: &'a str) -> Option<&'a str> {
-        proxy_family_match(self.ipv6, proxy_ip)
+    /// Drop everything from the UID that is not TCP (`--strict`): UDP, ICMP,
+    /// SCTP, ... Only loopback and DNS (UDP 53) stay reachable.
+    pub fn block_non_tcp(self) -> bool {
+        self.non_tcp_rules().iter().all(|rule| self.install(rule))
     }
 
-    /// Remove all iptables rules matching this UID from the nat and filter
-    /// OUTPUT chains. Returns `false` when any listing or delete command
-    /// failed — the caller can then report failure instead of pretending the
-    /// cleanup succeeded.
-    pub fn cleanup(&self) -> bool {
-        let cmd = self.cmd_name();
+    /// Reject the UID's TCP traffic, for a family that cannot be redirected,
+    /// so that apps quickly fall back to the other one.
+    pub fn block_tcp(self) -> bool {
+        // REJECT is an optional kernel feature; DROP always exists.
+        self.install(&self.block_rule("-p tcp", "REJECT"))
+            || self.install(&self.block_rule("-p tcp", "DROP"))
+    }
+
+    fn tcp_rules(self, listen_port: u16, proxy: SocketAddr) -> Vec<String> {
+        let head = format!(
+            "-t nat -I OUTPUT 1 -p tcp -m owner --uid-owner {}",
+            self.uid
+        );
+        let mut rules = vec![format!("{head} -j REDIRECT --to-ports {listen_port}")];
+        if proxy.is_ipv6() == self.ipv6 {
+            rules.push(format!(
+                "{head} -d {} --dport {} -j RETURN",
+                proxy.ip(),
+                proxy.port()
+            ));
+        }
+        rules.push(format!("{head} -d {} -j RETURN", self.loopback()));
+        rules
+    }
+
+    fn non_tcp_rules(self) -> [String; 2] {
+        [
+            self.block_rule("! -p tcp", "DROP"),
+            // Without DNS, most apps would not get to open a TCP connection.
+            format!(
+                "-t filter -I OUTPUT 1 -p udp -m owner --uid-owner {} --dport 53 -j RETURN",
+                self.uid
+            ),
+        ]
+    }
+
+    fn block_rule(self, matches: &str, target: &str) -> String {
+        format!(
+            "-t filter -I OUTPUT 1 {matches} -m owner --uid-owner {} ! -d {} -j {target}",
+            self.uid,
+            self.loopback()
+        )
+    }
+
+    /// Remove all rules matching this UID from the nat and filter OUTPUT
+    /// chains. Returns `false` when any listing or delete command failed.
+    pub fn cleanup(self) -> bool {
         let mut ok = true;
         let mut removed = 0u32;
 
         for table in ["nat", "filter"] {
-            let output = match Command::new(cmd)
-                .args(["-t", table, "-S", "OUTPUT"])
-                .output()
-            {
-                Ok(o) => o,
-                Err(e) => {
+            let listing = match self.exec(&format!("-t {table} -S OUTPUT")) {
+                Ok(output) => output.stdout,
+                Err(error) if self.ipv6 && table == "nat" && !error.contains("xtables lock") => {
+                    // No IPv6 NAT in this kernel, hence no rules either.
+                    debug!(error, "skipping IPv6 nat table");
+                    continue;
+                }
+                Err(error) => {
+                    warn!(error, "failed to list rules");
                     ok = false;
-                    error!(command = cmd, table, error = %e, "failed to run iptables listing");
                     continue;
                 }
             };
-            if !output.status.success() {
-                ok = false;
-                warn!(
-                    command = cmd,
-                    table,
-                    exit_code = output.status.code().unwrap_or(-1),
-                    stderr = %trim_output(&output.stderr),
-                    "failed to list iptables rules"
-                );
-                continue;
-            };
-
-            let rules = String::from_utf8_lossy(&output.stdout);
-            for line in rules.lines() {
-                // Token-level match: `--uid-owner 1000` must not accidentally
-                // match a rule for UID 10000 / 21000 (which the previous
-                // `line.contains(&uid_s)` substring check did).
-                if !rule_matches_uid(line, self.uid) {
+            for line in String::from_utf8_lossy(&listing).lines() {
+                let Some(rule) = line.strip_prefix("-A ") else {
+                    continue;
+                };
+                if !rule_matches_uid(rule, self.uid) {
                     continue;
                 }
-                let delete_rule = line.replace("-A ", "-D ");
-                let mut args: Vec<&str> = vec!["-t", table];
-                args.extend(delete_rule.split_whitespace());
-                debug!(command = cmd, args = ?args, "removing iptables rule");
-                match Command::new(cmd).args(&args).output() {
-                    Ok(o) if o.status.success() => removed += 1,
-                    Ok(o) => {
+                match self.exec(&format!("-t {table} -D {rule}")) {
+                    Ok(_) => removed += 1,
+                    Err(error) => {
+                        warn!(error, "failed to remove rule");
                         ok = false;
-                        warn!(
-                            command = cmd,
-                            rule = delete_rule.as_str(),
-                            exit_code = o.status.code().unwrap_or(-1),
-                            stderr = %trim_output(&o.stderr),
-                            "failed to remove iptables rule"
-                        );
-                    }
-                    Err(e) => {
-                        ok = false;
-                        warn!(
-                            command = cmd,
-                            rule = delete_rule.as_str(),
-                            error = %e,
-                            "failed to run iptables delete"
-                        );
                     }
                 }
             }
         }
 
         if removed > 0 {
-            info!(
-                uid = self.uid,
-                removed,
-                ipv6 = self.ipv6,
-                "cleaned iptables rules"
-            );
+            info!(uid = self.uid, removed, ipv6 = self.ipv6, "rules removed");
         }
         ok
     }
-}
-
-/// Return the proxy IP string if its address family matches `v6` (i.e. an
-/// IPv6 family iptables instance gets an IPv6 proxy, an IPv4 instance an IPv4
-/// proxy). Empty / unspecified IPs are filtered out.
-fn proxy_family_match(v6: bool, proxy_ip: &str) -> Option<&str> {
-    if proxy_ip.is_empty() || proxy_ip == "0.0.0.0" || proxy_ip == "::" {
-        return None;
-    }
-    let parsed: std::net::IpAddr = proxy_ip.parse().ok()?;
-    let family_matches = matches!(
-        (v6, parsed),
-        (false, std::net::IpAddr::V4(_)) | (true, std::net::IpAddr::V6(_))
-    );
-    family_matches.then_some(proxy_ip)
-}
-
-/// Build the `iptables` argument vectors for the `--strict` outbound UDP
-/// block, in *insertion order* — the order the commands should be issued.
-///
-/// Because every rule is inserted at the head of the filter OUTPUT chain
-/// (`-I OUTPUT 1`), the *effective* top-to-bottom evaluation order is the
-/// reverse of the insertion order. To make loopback-RETURN → proxy-RETURN →
-/// DROP the final evaluation order (so loopback / proxy / local UDP is never
-/// dropped), the rules are returned in reverse insertion order:
-///
-/// 1. the UDP DROP           (installed first → evaluated last)
-/// 2. the proxy RETURN       (only when `proxy_ip` family-matches `v6`)
-/// 3. the loopback RETURN    (installed last → evaluated first)
-///
-/// That leaves the DROP as the sole terminal action for any UDP that is not
-/// loopback and not the upstream proxy. The filter table (not nat) because
-/// DROP is a filtering action — legacy iptables rejects it in nat outright.
-fn strict_udp_commands(v6: bool, uid: u32, proxy_ip: &str, proxy_port: u16) -> Vec<Vec<String>> {
-    let mut out = Vec::with_capacity(3);
-
-    let head = vec![
-        "-t".to_string(),
-        "filter".to_string(),
-        "-I".to_string(),
-        "OUTPUT".to_string(),
-        "1".to_string(),
-    ];
-    let uid_s = uid.to_string();
-    let port_s = proxy_port.to_string();
-
-    // 1) The UDP DROP — inserted first so it is evaluated last.
-    let mut drop = head.clone();
-    drop.extend([
-        "-p".into(),
-        "udp".into(),
-        "-m".into(),
-        "owner".into(),
-        "--uid-owner".into(),
-        uid_s.clone(),
-        "-j".into(),
-        "DROP".into(),
-    ]);
-    out.push(drop);
-
-    // 2) Proxy RETURN (family-matching only).
-    if let Some(proxy) = proxy_family_match(v6, proxy_ip) {
-        let mut proxy_return = head.clone();
-        proxy_return.extend([
-            "-p".into(),
-            "udp".into(),
-            "-m".into(),
-            "owner".into(),
-            "--uid-owner".into(),
-            uid_s.clone(),
-            "-d".into(),
-            proxy.into(),
-            "--dport".into(),
-            port_s.clone(),
-            "-j".into(),
-            "RETURN".into(),
-        ]);
-        out.push(proxy_return);
-    }
-
-    // 3) Loopback RETURN — inserted last so it is evaluated first.
-    let lo = if v6 { "::1/128" } else { "127.0.0.0/8" };
-    let mut loop_return = head.clone();
-    loop_return.extend([
-        "-p".into(),
-        "udp".into(),
-        "-m".into(),
-        "owner".into(),
-        "--uid-owner".into(),
-        uid_s,
-        "-d".into(),
-        lo.into(),
-        "-j".into(),
-        "RETURN".into(),
-    ]);
-    out.push(loop_return);
-
-    out
-}
-
-/// Build the `iptables` argument vector that REDIRECTs UDP port 53 from
-/// `uid` to the local DNS interceptor on `dns_port`. Same command shape for
-/// both families: iptables and ip6tables share the syntax, only the binary
-/// differs (picked by `cmd_name`).
-fn dns_redirect_command(uid: u32, dns_port: u16) -> Vec<String> {
-    [
-        "-t".to_string(),
-        "nat".to_string(),
-        "-I".to_string(),
-        "OUTPUT".to_string(),
-        "1".to_string(),
-        "-p".to_string(),
-        "udp".to_string(),
-        "-m".to_string(),
-        "owner".to_string(),
-        "--uid-owner".to_string(),
-        uid.to_string(),
-        "--dport".to_string(),
-        "53".to_string(),
-        "-j".to_string(),
-        "REDIRECT".to_string(),
-        "--to-ports".to_string(),
-        dns_port.to_string(),
-    ]
-    .to_vec()
-}
-
-/// Build the `iptables` argument vector that REDIRECTs this UID's TCP to the
-/// fake-IP range (shared `dns::FAKE_IP_BASE` / prefix, handed out by
-/// `dns::NameMap`) to the TCP listener. Without it, fake-IP connections hit
-/// the loopback RETURN from
-/// [`Iptables::apply`] and bypass the proxy entirely. IPv4-only: fake IPs are
-/// v4 (AAAA answers are NODATA).
-fn fake_range_redirect_command(uid: u32, listen_port: u16) -> Vec<String> {
-    [
-        "-t".to_string(),
-        "nat".to_string(),
-        "-I".to_string(),
-        "OUTPUT".to_string(),
-        "1".to_string(),
-        "-p".to_string(),
-        "tcp".to_string(),
-        "-m".to_string(),
-        "owner".to_string(),
-        "--uid-owner".to_string(),
-        uid.to_string(),
-        "-d".to_string(),
-        format!("{FAKE_IP_BASE}/{FAKE_IP_PREFIX}"),
-        "-j".to_string(),
-        "REDIRECT".to_string(),
-        "--to-ports".to_string(),
-        listen_port.to_string(),
-    ]
-    .to_vec()
 }
 
 /// Short, log-friendly excerpt of a child process's stderr.
@@ -562,6 +219,15 @@ fn rule_matches_uid(line: &str, uid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const V4: Iptables = Iptables {
+        uid: 10188,
+        ipv6: false,
+    };
+    const V6: Iptables = Iptables {
+        uid: 10188,
+        ipv6: true,
+    };
 
     #[test]
     fn test_rule_matches_uid_exact() {
@@ -614,151 +280,43 @@ mod tests {
         ));
     }
 
-    // ---------- family_matched_proxy ----------
+    // ---------- rule builders ----------
 
     #[test]
-    fn test_family_matched_proxy_v4_to_iptables() {
-        let ip4 = Iptables {
-            uid: 1000,
-            ipv6: false,
-        };
-        assert_eq!(ip4.family_matched_proxy("1.2.3.4"), Some("1.2.3.4"));
-        assert_eq!(ip4.family_matched_proxy("127.0.0.1"), Some("127.0.0.1"));
-    }
-
-    #[test]
-    fn test_family_matched_proxy_v6_to_ip6tables() {
-        let ip6 = Iptables {
-            uid: 1000,
-            ipv6: true,
-        };
-        assert_eq!(ip6.family_matched_proxy("::1"), Some("::1"));
-        assert_eq!(ip6.family_matched_proxy("2001:db8::1"), Some("2001:db8::1"));
-    }
-
-    #[test]
-    fn test_family_matched_proxy_cross_family_rejected() {
-        // IPv4 proxy must NOT be passed to ip6tables...
-        let ip6 = Iptables {
-            uid: 1000,
-            ipv6: true,
-        };
-        assert_eq!(ip6.family_matched_proxy("1.2.3.4"), None);
-        assert_eq!(ip6.family_matched_proxy("127.0.0.1"), None);
-        // ...and IPv6 proxy must NOT be passed to iptables.
-        let ip4 = Iptables {
-            uid: 1000,
-            ipv6: false,
-        };
-        assert_eq!(ip4.family_matched_proxy("::1"), None);
-        assert_eq!(ip4.family_matched_proxy("2001:db8::1"), None);
-    }
-
-    #[test]
-    fn test_family_matched_proxy_empty_or_unspecified() {
-        let ip4 = Iptables {
-            uid: 1000,
-            ipv6: false,
-        };
-        assert_eq!(ip4.family_matched_proxy(""), None);
-        assert_eq!(ip4.family_matched_proxy("0.0.0.0"), None);
-        let ip6 = Iptables {
-            uid: 1000,
-            ipv6: true,
-        };
-        assert_eq!(ip6.family_matched_proxy(""), None);
-        assert_eq!(ip6.family_matched_proxy("::"), None);
-    }
-
-    #[test]
-    fn test_family_matched_proxy_invalid() {
-        let ip4 = Iptables {
-            uid: 1000,
-            ipv6: false,
-        };
-        assert_eq!(ip4.family_matched_proxy("garbage"), None);
-        assert_eq!(ip4.family_matched_proxy("999.999.999.999"), None);
-    }
-
-    // ---------- strict_udp_commands ----------
-
-    fn join(cmd: &[String]) -> String {
-        cmd.join(" ")
-    }
-
-    #[test]
-    fn strict_udp_commands_ipv4_drop_inserted_first() {
-        let cmds = strict_udp_commands(false, 10188, "1.2.3.4", 8080);
-        assert_eq!(cmds.len(), 3);
-        // Index 0 is the DROP (inserted first → evaluated last), in filter
-        // (legacy iptables rejects DROP in nat).
-        let drop_cmd = join(&cmds[0]);
-        assert!(
-            drop_cmd.starts_with("-t filter -I OUTPUT 1"),
-            "got: {drop_cmd}"
+    fn tcp_rules_exempt_loopback_and_proxy_before_redirecting() {
+        // Insertion order: the redirect goes in first, so it is evaluated last.
+        assert_eq!(
+            V4.tcp_rules(5280, "1.2.3.4:8080".parse().unwrap()),
+            [
+                "-t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 10188 -j REDIRECT --to-ports 5280",
+                "-t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 10188 -d 1.2.3.4 --dport 8080 -j RETURN",
+                "-t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 10188 -d 127.0.0.0/8 -j RETURN",
+            ]
         );
-        assert!(drop_cmd.ends_with("-j DROP"), "got: {drop_cmd}");
-        assert!(drop_cmd.contains("-p udp"));
-        assert!(drop_cmd.contains("--uid-owner 10188"));
-        // Middle is the family-matching proxy RETURN.
-        assert!(join(&cmds[1]).contains("-d 1.2.3.4"));
-        assert!(join(&cmds[1]).contains("--dport 8080"));
-        assert!(join(&cmds[1]).ends_with("-j RETURN"));
-        // Last is the IPv4 loopback RETURN (installed last → evaluated first).
-        assert!(join(&cmds[2]).contains("-d 127.0.0.0/8"));
-        assert!(join(&cmds[2]).ends_with("-j RETURN"));
     }
 
     #[test]
-    fn strict_udp_commands_ipv6_uses_v6_loopback() {
-        let cmds = strict_udp_commands(true, 10188, "2001:db8::1", 5280);
-        assert_eq!(cmds.len(), 3);
-        assert!(join(&cmds[0]).ends_with("-j DROP"));
-        assert!(join(&cmds[1]).contains("-d 2001:db8::1"));
-        assert!(join(&cmds[1]).contains("--dport 5280"));
-        assert!(join(&cmds[2]).contains("-d ::1/128"));
-        assert!(join(&cmds[2]).ends_with("-j RETURN"));
+    fn tcp_rules_skip_proxy_of_other_family() {
+        let v4_proxy = "1.2.3.4:8080".parse().unwrap();
+        let v6_proxy = "[2001:db8::1]:8080".parse().unwrap();
+        assert_eq!(V6.tcp_rules(1, v4_proxy).len(), 2);
+        assert_eq!(V4.tcp_rules(1, v6_proxy).len(), 2);
+        let rules = V6.tcp_rules(1, v6_proxy);
+        assert!(rules[1].contains("-d 2001:db8::1 --dport 8080 -j RETURN"));
+        assert!(rules[2].contains("-d ::1/128 -j RETURN"));
     }
 
     #[test]
-    fn strict_udp_commands_cross_family_proxy_omits_proxy_return() {
-        // IPv6 iptables instance with an IPv4 proxy -> no proxy return rule.
-        let cmds = strict_udp_commands(true, 10188, "1.2.3.4", 8080);
-        assert_eq!(cmds.len(), 2); // DROP + loopback RETURN
-        assert!(join(&cmds[0]).ends_with("-j DROP"));
-        assert!(join(&cmds[1]).contains("-d ::1/128"));
-        assert!(join(&cmds[1]).ends_with("-j RETURN"));
-    }
-
-    #[test]
-    fn strict_udp_commands_always_drops_with_uid_owner() {
-        for v6 in [false, true] {
-            let cmds = strict_udp_commands(v6, 9999, "1.2.3.4", 8080);
-            let drop_cmd = join(&cmds[0]);
-            assert!(drop_cmd.contains("--uid-owner 9999"), "got: {drop_cmd}");
-            assert!(drop_cmd.contains("OUTPUT"));
-            assert!(drop_cmd.ends_with("-j DROP"));
-        }
-    }
-
-    #[test]
-    fn dns_redirect_command_targets_uid_udp_53() {
-        let cmd = join(&dns_redirect_command(10188, 5280));
-        assert!(cmd.starts_with("-t nat -I OUTPUT 1"), "got: {cmd}");
-        assert!(cmd.contains("-p udp"));
-        assert!(cmd.contains("--uid-owner 10188"));
-        assert!(cmd.contains("--dport 53"));
-        assert!(cmd.ends_with("-j REDIRECT --to-ports 5280"), "got: {cmd}");
-    }
-
-    #[test]
-    fn fake_range_redirect_command_targets_uid_tcp_fake_range() {
-        let cmd = join(&fake_range_redirect_command(10188, 15280));
-        assert!(cmd.starts_with("-t nat -I OUTPUT 1"), "got: {cmd}");
-        assert!(cmd.contains("-p tcp"));
-        assert!(cmd.contains("--uid-owner 10188"));
-        assert!(cmd.contains("-d 127.1.0.0/16"), "got: {cmd}");
-        assert!(cmd.ends_with("-j REDIRECT --to-ports 15280"), "got: {cmd}");
+    fn non_tcp_rules_exempt_dns_and_loopback() {
+        // Insertion order: the drop goes in first, so it is evaluated last.
+        assert_eq!(
+            V4.non_tcp_rules(),
+            [
+                "-t filter -I OUTPUT 1 ! -p tcp -m owner --uid-owner 10188 ! -d 127.0.0.0/8 -j DROP",
+                "-t filter -I OUTPUT 1 -p udp -m owner --uid-owner 10188 --dport 53 -j RETURN",
+            ]
+        );
+        assert!(V6.non_tcp_rules()[0].contains("! -d ::1/128"));
     }
 
     #[test]

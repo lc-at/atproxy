@@ -1,56 +1,28 @@
-atproxy is a transparent proxy that can be used to redirect an
-Android app's TCP traffic via an upstream HTTP proxy. Routes
-traffic from a specific Android UID through an upstream HTTP
-proxy (e.g. Burp Suite) using iptables NAT REDIRECT.
+atproxy transparently routes the TCP traffic of a single Android app
+(or any Linux UID) through an upstream HTTP proxy such as Burp Suite,
+using iptables.
 
  Android      ...........       Upstream
    app    <-> | atproxy | <->  HTTP Proxy  <->  Original dest.
-(uid: 37)     ``````````'    (pentest:8080)
+(uid: 37)     ``````````'   (1.2.3.4:8080)
 
-Requirements
-  - root (iptables + SO_ORIGINAL_DST)
-  - Linux/Android with iptables; --ipv6 additionally needs ip6tables
-    with NAT (kernel CONFIG_IP6_NF_NAT)
+Usage (as root)
+  ./atproxy com.example 1.2.3.4:8080
+  ./atproxy 10188,10200 user:pass@1.2.3.4:8080 --exclude 10.0.0.0/8
+  ./atproxy com.example [2001:db8::1]:8080 --strict
+  ./atproxy --clean com.example  # remove stale rules after a crash
+
+  --strict also blocks everything that is not TCP (QUIC, ...), except DNS.
+  See `./atproxy --help` for all options.
 
 Build
+  Pre-built binaries: https://github.com/lc-at/atproxy/releases
   cargo build --release
   make android        # static aarch64 binary for Android
-  Pre-built binaries: https://github.com/lc-at/atproxy/releases
-  The binary version comes from git tags (`git describe`).
-
-Usage
-  ./atproxy 37 pentest:8080
-  ./atproxy com.example pentest:8080
-  ./atproxy 10188,10200 1.2.3.4:8080 --exclude 10.0.0.0/8 --strict --ipv6
-  ./atproxy --clean 37           # remove stale rules (no PROXY needed)
-
-  TARGET: package name (resolved via `pm list packages -U`), a UID, or a
-  comma-separated UID list. PROXY must be an IP literal (hostnames are
-  rejected; use /etc/hosts or pass the IP). Run `./atproxy --help` for
-  all options.
-
-Features and limitations
-  - TCP only. Without --strict, UDP (QUIC/DNS tunnels) from the target
-    UID is untouched and can bypass inspection; --strict blocks UDP
-    (needs --ipv6 so IPv6 cannot leak either). Other protocols (ICMP,
-    SCTP, ...) are never proxied.
-  - --dns intercepts the app's DNS: A queries get fake IPs (127.1.0.0/16),
-    AAAA gets NODATA, and the upstream proxy resolves the name inside
-    CONNECT. --resolve pins NAME=IP (traffic to it still goes through the
-    upstream proxy unless the IP is in --exclude). Non-address DNS types
-    are relayed to the app's resolver verbatim when the kernel exposes the
-    pre-NAT destination in the orig-dst cmsg; upstream Linux reports only
-    the post-NAT address for redirected UDP, in which case those queries
-    get SERVFAIL (still exactly one answer, never a hang or a loop).
-  - No upstream proxy authentication support.
-  - IPv6 is opt-in via --ipv6; without it only IPv4 is proxied.
-  - Runs as root and binds its listeners on all interfaces.
 
 Testing
   cargo test --locked --all-targets -- --test-threads=1
-  Root integration tests (iptables, relay e2e) need root/capabilities and
-  skip otherwise. CI's root-e2e job runs them with sudo on an ephemeral
-  Ubuntu runner. The Docker harness also runs them all:
+  Tests that need root skip otherwise; to run them in a container:
     docker build -t atproxy-tests .
     docker run --rm --cap-add=NET_ADMIN atproxy-tests
 

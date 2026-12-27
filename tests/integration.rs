@@ -3,7 +3,6 @@ mod common;
 
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -27,7 +26,6 @@ fn test_cli_help() {
     assert!(stdout.contains("[PROXY]"));
     assert!(stdout.contains("--clean"));
     assert!(stdout.contains("--port"));
-    assert!(stdout.contains("--ipv6"));
     assert!(stdout.contains("--verbose"));
     assert!(
         stdout.contains("--exclude"),
@@ -37,48 +35,6 @@ fn test_cli_help() {
         stdout.contains("--strict"),
         "help should document --strict, got: {stdout}"
     );
-    assert!(
-        stdout.contains("--dns"),
-        "help should document --dns, got: {stdout}"
-    );
-    assert!(
-        stdout.contains("--resolve"),
-        "help should document --resolve, got: {stdout}"
-    );
-    assert!(
-        stdout.contains("--dns-port"),
-        "help should document --dns-port, got: {stdout}"
-    );
-}
-
-#[test]
-fn test_cli_resolve_bad_entry() {
-    let output = Command::new(bin())
-        .args(["10188", "127.0.0.1:8080", "--resolve", "garbage"])
-        .output()
-        .unwrap();
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.status.success(), "bad --resolve must fail fast");
-    assert!(combined.contains("--resolve"), "got: {combined}");
-}
-
-#[test]
-fn test_cli_resolve_bad_ip() {
-    let output = Command::new(bin())
-        .args(["10188", "127.0.0.1:8080", "--resolve", "a.test=garbage"])
-        .output()
-        .unwrap();
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.status.success(), "bad --resolve IP must fail fast");
-    assert!(combined.contains("--resolve"), "got: {combined}");
 }
 
 #[test]
@@ -150,122 +106,35 @@ fn test_cli_comma_uids_bad_mixed() {
     );
 }
 
+/// `--clean` lists the UID's rules in both tables and deletes exactly those.
 #[test]
-fn test_cli_strict_requires_ipv6() {
-    // --strict without --ipv6 would leave IPv6 leaking: fail fast, before
-    // the root check (so this runs in any environment).
-    let output = Command::new(bin())
-        .args([
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-            "--strict",
-        ])
-        .output()
-        .unwrap();
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.status.success(),
-        "--strict without --ipv6 must fail"
-    );
-    assert!(
-        combined.contains("--ipv6"),
-        "expected the --ipv6 requirement, got: {combined}"
-    );
-}
-
-/// Test that atproxy applies the correct iptables rules when started.
-/// Uses mock iptables to verify rule generation without needing root.
-#[test]
-fn test_iptables_apply_generates_rules() {
+fn test_clean_deletes_listed_rules() {
     let mock = MockIptables::install(UID_TEST);
-
-    // Use the Iptables module directly (via the binary with --clean won't
-    // work because it needs root for bind). Instead, test the module via
-    // the binary's --clean path which calls cleanup after resolving args.
-    // --clean returns before the root check, so it works without root.
-    //
-    // But --clean calls cleanup which needs to see rules in the listing.
-    // The mock outputs fake rules for UID_TEST, so cleanup will find them.
-
-    let _ = Command::new(bin())
-        .args([
-            "--clean",
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-        ])
-        .output()
+    let status = Command::new(bin())
+        .args(["--clean", &UID_TEST.to_string()])
+        .status()
         .unwrap();
+    assert!(status.success());
 
-    // The mock should have received calls: at least `-S OUTPUT` listing
-    // and delete commands for the fake rules.
-    let calls = mock.calls();
-    assert!(!calls.is_empty(), "mock iptables should have been called");
-
-    // Should have a listing call
-    assert!(
-        calls.iter().any(|(cmd, args)| {
-            cmd == "iptables" && args.contains("-S") && args.contains("OUTPUT")
-        }),
-        "should list rules via -S OUTPUT, got: {calls:?}"
-    );
-
-    // Should have delete calls for the UID's rules
-    assert!(
-        calls.iter().any(|(_, args)| args.contains("-D")),
-        "should delete stale rules, got: {calls:?}"
-    );
-}
-
-/// Test that the REDIRECT rule targets the correct UID and port.
-#[test]
-fn test_iptables_redirect_rule() {
-    let mock = MockIptables::install(UID_TEST);
-
-    // We test the Iptables module indirectly by triggering --clean,
-    // but more directly, we test rule content via the mock log.
-    // First, let's verify rule content by checking what a full run would do.
-    //
-    // Since we can't run the full binary (needs root), we test the Iptables
-    // module directly from the integration test by importing it...
-    // Actually, integration tests can't import crate internals.
-    //
-    // Instead, use a subprocess approach: spawn the binary which applies rules
-    // (will fail at root check, but iptables apply happens before root check
-    // in the current code? Let me check the flow...
-    //
-    // Flow: parse args →  resolve UIDs →  if --clean, cleanup and return
-    // →  parse proxy →  DNS resolve →  ROOT CHECK →  apply iptables
-    //
-    // So iptables apply happens AFTER root check. We can't test it without root.
-    // But --clean works without root (returns before root check).
-    //
-    // For apply testing, we'd need to either:
-    // 1. Reorder the code (move root check before DNS resolution)
-    //    -- No, that changes behavior
-    // 2. Test the iptables module directly
-    //    -- Can't from integration tests (private module)
-    // 3. Accept this limitation and test --clean only
-    //
-    // Let's test --clean thoroughly instead, which exercises the cleanup logic.
-
-    // Already tested above that --clean generates listing + delete calls.
-    // Let's verify the delete commands contain the right UID.
-    let all_calls = mock.calls();
-    let delete_calls: Vec<_> = all_calls
-        .iter()
-        .filter(|(_, args)| args.contains("-D"))
+    let calls: Vec<String> = mock
+        .calls()
+        .into_iter()
+        .filter(|(cmd, _)| cmd == "iptables")
+        .map(|(_, args)| args)
         .collect();
-
-    for (_, args) in &delete_calls {
-        assert!(
-            args.contains(&UID_TEST.to_string()),
-            "delete rule should target UID {UID_TEST}, got: {args}"
-        );
-    }
+    assert_eq!(
+        calls,
+        [
+            "-t nat -S OUTPUT".to_string(),
+            format!(
+                "-t nat -D OUTPUT -p tcp -m owner --uid-owner {UID_TEST} -j REDIRECT --to-port 9999"
+            ),
+            format!(
+                "-t nat -D OUTPUT -p tcp -m owner --uid-owner {UID_TEST} -d 127.0.0.0/8 -j RETURN"
+            ),
+            "-t filter -S OUTPUT".to_string(),
+        ]
+    );
 }
 
 /// Test that --clean with comma-separated UIDs generates rules for each UID.
@@ -326,15 +195,18 @@ fn test_mock_iptables_infrastructure() {
     assert!(stdout.contains("RETURN"));
 }
 
-/// Test that ip6tables is called when -6 flag is used.
+/// IPv6 rules are cleaned without asking for it.
 #[test]
-fn test_ipv6_uses_ip6tables() {
+fn test_clean_covers_ipv6() {
+    if !ipv6_available() {
+        eprintln!("skipping: IPv6 unavailable");
+        return;
+    }
     let mock = MockIptables::install(UID_TEST);
 
     let _ = Command::new(bin())
         .args([
             "--clean",
-            "-6",
             &UID_TEST.to_string(),
             &format!("127.0.0.1:{PROXY_PORT}"),
         ])
@@ -345,7 +217,7 @@ fn test_ipv6_uses_ip6tables() {
     let ip6_calls: Vec<_> = calls.iter().filter(|(cmd, _)| cmd == "ip6tables").collect();
     assert!(
         !ip6_calls.is_empty(),
-        "should call ip6tables when -6 flag is set, got: {calls:?}"
+        "should call ip6tables by default, got: {calls:?}"
     );
 }
 
@@ -423,9 +295,6 @@ fn skip_when_root() -> bool {
 fn clean_test_rules() {
     let _ = Command::new(bin())
         .args(["--clean", &UID_TEST.to_string()])
-        .output();
-    let _ = Command::new(bin())
-        .args(["--clean", "-6", &UID_TEST.to_string()])
         .output();
 }
 
@@ -576,8 +445,8 @@ async fn test_root_partial_rule_failure_rolls_back() {
 root_test!(test_root_e2e_traffic_relay, {
     // Bound on all addresses: the client reaches it via the dummy IP
     // 10.0.0.1, not 127.0.0.1.
-    let (_, echo_h) = echo_server_any(19999).await;
-    let (_, proxy_h) = connect_proxy(PROXY_PORT).await;
+    let echo_h = echo_server(19999).await;
+    let (_, _, proxy_h) = connect_proxy(PROXY_PORT).await;
 
     let _ap = Proc::spawn(
         &bin(),
@@ -611,30 +480,21 @@ root_test!(test_root_e2e_traffic_relay, {
     tokio::time::sleep(Duration::from_millis(200)).await;
 });
 
-/// Number of filter OUTPUT rules that are a UDP DROP matching `uid`.
-fn udp_drop_rule_count(uid: u32) -> u32 {
+/// Number of filter OUTPUT rules that DROP non-TCP traffic of `uid`.
+fn drop_rule_count(uid: u32) -> u32 {
     let output = Command::new("iptables")
-        .args(["-t", "filter", "-n", "-L", "OUTPUT"])
+        .args(["-t", "filter", "-S", "OUTPUT"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()
-        .filter(|l| l.contains("udp") && l.contains("DROP") && l.contains(&uid.to_string()))
+        .filter(|l| l.contains("! -p tcp") && l.contains("DROP") && l.contains(&uid.to_string()))
         .count() as u32
 }
 
 root_test!(test_root_strict_installs_and_removes_udp_drop, {
-    // --strict requires --ipv6 (fail closed), which needs IPv6 NAT + stack.
-    if !ip6_nat_available() || tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
-        eprintln!("skipping: IPv6 NAT/stack unavailable");
-        return;
-    }
-    assert_eq!(
-        udp_drop_rule_count(UID_TEST),
-        0,
-        "precondition: no drop rule"
-    );
+    assert_eq!(drop_rule_count(UID_TEST), 0, "precondition: no drop rule");
 
     let _ap = Proc::spawn(
         &bin(),
@@ -643,77 +503,30 @@ root_test!(test_root_strict_installs_and_removes_udp_drop, {
             &format!("127.0.0.1:{PROXY_PORT}"),
             "-p",
             &TPROXY_PORT.to_string(),
-            "-6",
             "--strict",
         ],
     );
     assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
 
     assert!(
-        udp_drop_rule_count(UID_TEST) >= 1,
-        "--strict should add a UDP DROP rule"
+        drop_rule_count(UID_TEST) >= 1,
+        "--strict should add a DROP rule"
     );
 
     _ap.stop();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        udp_drop_rule_count(UID_TEST),
+        drop_rule_count(UID_TEST),
         0,
-        "--strict UDP DROP rule should be removed on exit"
+        "--strict DROP rule should be removed on exit"
     );
 });
-
-/// Shell command that sends a DNS query for `name` (ID 0x1234, given qtype)
-/// to the intercepted resolver at 127.0.0.1:53 and prints the raw response.
-fn dns_query_cmd(name: &str, qtype: u16) -> String {
-    dns_query_cmd_to("127.0.0.1 53", name, qtype)
-}
-
-/// Like [`dns_query_cmd`] but aimed at `addr` (`"host port"` for nc).
-fn dns_query_cmd_to(addr: &str, name: &str, qtype: u16) -> String {
-    let mut q = vec![
-        0x12u8, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    for label in name.split('.') {
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.push(0);
-    q.extend_from_slice(&qtype.to_be_bytes());
-    q.push(0);
-    q.push(1);
-    let octal: String = q.iter().map(|b| format!("\\{b:03o}")).collect();
-    format!("printf '{octal}' | nc -u -w2 {addr}")
-}
 
 /// `run_as_uid` on the blocking pool so tokio can keep serving mocks.
 async fn run_as(uid: u32, cmd: String) -> std::process::Output {
     tokio::task::spawn_blocking(move || run_as_uid(uid, &cmd))
         .await
         .unwrap()
-}
-
-/// Fake upstream DNS on 127.0.0.1:53 answering NXDOMAIN for every query.
-/// Returns the query counter so tests can assert what was forwarded.
-async fn fake_nxdomain_dns() -> (Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
-    let sock = tokio::net::UdpSocket::bind("127.0.0.1:53")
-        .await
-        .expect("bind 127.0.0.1:53");
-    let counter = Arc::new(AtomicU32::new(0));
-    let c = Arc::clone(&counter);
-    let handle = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
-            c.fetch_add(1, Ordering::SeqCst);
-            let mut resp = buf[..n].to_vec();
-            if resp.len() >= 4 {
-                resp[2] = 0x81; // QR
-                resp[3] = 0x83; // NXDOMAIN
-            }
-            let _ = sock.send_to(&resp, from).await;
-        }
-    });
-    (counter, handle)
 }
 
 /// CONNECT proxy mock: records each CONNECT authority and relays the tunnel
@@ -770,313 +583,152 @@ async fn recording_proxy(
     (seen, handle)
 }
 
-root_test!(test_root_dns_offload_and_txt_relay, {
-    let (upstream_queries, fake_h) = fake_nxdomain_dns().await;
-
-    let _ap = Proc::spawn(
-        &bin(),
-        &[
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-            "-p",
-            &TPROXY_PORT.to_string(),
-            "--dns",
-            "--resolve",
-            "over.test=10.1.2.3",
-        ],
-    );
-    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
-
-    // --resolve pins a real IP, answered without touching upstream.
-    let resp = run_as(UID_TEST, dns_query_cmd("over.test", 1)).await.stdout;
-    assert!(resp.len() >= 12, "short override response: {resp:?}");
-    assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
-    assert_eq!(resp[3] & 0x0f, 0, "override must answer NOERROR");
-    assert_eq!(
-        u16::from_be_bytes([resp[6], resp[7]]),
-        1,
-        "override must answer with one record"
-    );
-    assert_eq!(&resp[resp.len() - 4..], &[10, 1, 2, 3], "A record payload");
-
-    // Everything else gets a fake IP (127.1.0.0/16): no resolution on-device.
-    let resp = run_as(UID_TEST, dns_query_cmd("fake.test", 1)).await.stdout;
-    assert!(resp.len() >= 12, "short fake-IP response: {resp:?}");
-    assert_eq!(resp[3] & 0x0f, 0, "fake answer must be NOERROR");
-    assert_eq!(
-        &resp[resp.len() - 4..resp.len() - 2],
-        &[127, 1],
-        "fake range"
-    );
-    assert_eq!(
-        upstream_queries.load(Ordering::SeqCst),
-        0,
-        "A lookups must never hit the upstream DNS"
-    );
-
-    // Non-address qtypes can't be offloaded: TXT relays to the app's DNS
-    // server and NXDOMAIN comes back verbatim.
-    let out = run_as(UID_TEST, dns_query_cmd("nx.test", 16)).await;
-    let resp = out.stdout.clone();
-    if resp.len() >= 12 && resp[3] & 0x0f == 2 {
-        // SERVFAIL: upstream Linux builds the original-destination cmsg from
-        // the post-DNAT headers (ip_sockglue.c), so this kernel cannot reveal
-        // which resolver the app asked — relay is impossible and SERVFAIL is
-        // the documented fallback. Also guard against the old self-forward
-        // loop: the query must never be re-sent to atproxy itself.
-        eprintln!("skipping TXT relay assertion: kernel cmsg is NAT-blind (SERVFAIL fallback)");
-        assert_eq!(
-            upstream_queries.load(Ordering::SeqCst),
-            0,
-            "must not forward the query to itself"
-        );
-        return;
-    }
-    assert!(
-        resp.len() >= 12,
-        "short relayed response: {resp:?}, status: {:?}, nc stderr: {:?}, upstream_seen: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr),
-        upstream_queries.load(Ordering::SeqCst)
-    );
-    assert_eq!(&resp[..2], &[0x12, 0x34], "ID must be echoed");
-    assert_eq!(resp[3] & 0x0f, 3, "NXDOMAIN must be relayed, not swallowed");
-    assert_eq!(
-        upstream_queries.load(Ordering::SeqCst),
-        1,
-        "only the TXT query may reach the upstream"
-    );
-
-    _ap.stop();
-    fake_h.abort();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-});
-
-root_test!(test_root_connect_uses_hostname_for_faked_names, {
-    let (_, echo_h) = echo_server(19999).await;
-    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
-
-    let _ap = Proc::spawn(
-        &bin(),
-        &[
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-            "-p",
-            &TPROXY_PORT.to_string(),
-            "--dns",
-        ],
-    );
-    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
-
-    // A name the device cannot resolve yields a fake IP...
-    let resp = run_as(UID_TEST, dns_query_cmd("fake.test", 1)).await.stdout;
-    assert!(resp.len() >= 16, "short fake-IP response: {resp:?}");
-    let fake = format!(
-        "{}.{}.{}.{}",
-        resp[resp.len() - 4],
-        resp[resp.len() - 3],
-        resp[resp.len() - 2],
-        resp[resp.len() - 1]
-    );
-
-    // ...and the connection to it becomes CONNECT fake.test:19999 — the
-    // proxy resolves the name, atproxy never did.
-    let out = run_as(UID_TEST, format!("echo HELLO | nc -w3 {fake} 19999"))
-        .await
-        .stdout;
-    assert!(
-        String::from_utf8_lossy(&out).contains("HELLO"),
-        "tunnel through proxy must carry the payload, got: {out:?}"
-    );
-    assert_eq!(
-        seen.lock().unwrap().clone(),
-        vec!["fake.test:19999".to_string()],
-        "CONNECT must carry the hostname"
-    );
-
-    _ap.stop();
-    echo_h.abort();
-    proxy_h.abort();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-});
-
-root_test!(test_root_dns_port_selection, {
-    // --dns-port pins the interceptor: probe it directly (no REDIRECT
-    // needed — a fake-IP A answer needs no original destination).
-    let _ap = Proc::spawn(
-        &bin(),
-        &[
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-            "--dns",
-            "--dns-port",
-            "15353",
-        ],
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    let resp = run_as(
-        UID_TEST,
-        dns_query_cmd_to("127.0.0.1 15353", "port.test", 1),
-    )
-    .await
-    .stdout;
-    assert!(resp.len() >= 12, "no answer on --dns-port 15353: {resp:?}");
-    assert_eq!(
-        &resp[resp.len() - 4..resp.len() - 2],
-        &[127, 1],
-        "fake range"
-    );
-
-    // And the iptables rule must point at the same port.
-    let rules = Command::new("iptables")
-        .args(["-t", "nat", "-S", "OUTPUT"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&rules.stdout);
-    assert!(
-        stdout.contains("--dport 53") && stdout.contains("--to-ports 15353"),
-        "DNS rule must target the selected port:\n{stdout}"
-    );
-
-    _ap.stop();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-});
-
-root_test!(test_root_random_ports_end_to_end, {
-    let (_, echo_h) = echo_server(19999).await;
-    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
-
-    // No -p / --dns-port: both listeners get random kernel-assigned ports,
-    // and the REDIRECT rules must follow them.
-    let _ap = Proc::spawn(
-        &bin(),
-        &[
-            &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
-            "--dns",
-        ],
-    );
-
-    // DNS over the random interceptor port, via REDIRECT.
-    let mut resp = Vec::new();
-    for _ in 0..20 {
-        resp = run_as(UID_TEST, dns_query_cmd("rand.test", 1)).await.stdout;
-        if resp.len() >= 12 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    assert!(resp.len() >= 12, "DNS never answered: {resp:?}");
-    assert_eq!(
-        &resp[resp.len() - 4..resp.len() - 2],
-        &[127, 1],
-        "fake range"
-    );
-    let fake = format!(
-        "{}.{}.{}.{}",
-        resp[resp.len() - 4],
-        resp[resp.len() - 3],
-        resp[resp.len() - 2],
-        resp[resp.len() - 1]
-    );
-
-    // TCP over the random redirect port.
-    let mut out = Vec::new();
-    for _ in 0..10 {
-        out = run_as(UID_TEST, format!("echo HELLO | nc -w2 {fake} 19999"))
-            .await
-            .stdout;
-        if String::from_utf8_lossy(&out).contains("HELLO") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    assert!(
-        String::from_utf8_lossy(&out).contains("HELLO"),
-        "TCP relay over random port failed: {out:?}"
-    );
-    assert_eq!(
-        seen.lock().unwrap().clone(),
-        vec!["rand.test:19999".to_string()],
-        "CONNECT must carry the hostname"
-    );
-
-    _ap.stop();
-    echo_h.abort();
-    proxy_h.abort();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-});
-
-root_test!(test_root_strict_keeps_dns_alive, {
-    // --strict requires --ipv6 (fail closed), which needs IPv6 NAT + stack.
-    if !ip6_nat_available() || tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+root_test!(test_root_ipv6_traffic_relay, {
+    if !ip6_nat_available() || !ipv6_available() {
         eprintln!("skipping: IPv6 NAT/stack unavailable");
         return;
     }
-    let _ap = Proc::spawn(
+    add_dummy_ip("fd00::1");
+    let echo_h = echo_server(19999).await;
+    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
+    let ap = Proc::spawn(
         &bin(),
         &[
             &UID_TEST.to_string(),
             &format!("127.0.0.1:{PROXY_PORT}"),
             "-p",
             &TPROXY_PORT.to_string(),
-            "-6",
+        ],
+    );
+    assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
+
+    let out = run_as(UID_TEST, "echo SIX | nc -w3 fd00::1 443".to_string())
+        .await
+        .stdout;
+    assert!(String::from_utf8_lossy(&out).contains("SIX"), "got {out:?}");
+    assert_eq!(*seen.lock().unwrap(), ["[fd00::1]:443"]);
+
+    ap.stop();
+    remove_dummy_ip("fd00::1");
+    echo_h.abort();
+    proxy_h.abort();
+});
+
+// Without a working IPv6 redirect, IPv6 must be blocked rather than bypass the
+// proxy. Mock iptables: only the ip6tables loopback exemption fails.
+#[tokio::test]
+async fn test_root_ipv6_without_nat_is_blocked() {
+    if !skip_unless_root() {
+        return;
+    }
+    if !ipv6_available() {
+        eprintln!("skipping: IPv6 unavailable");
+        return;
+    }
+    let owner = format!("-m owner --uid-owner {UID_TEST}");
+    let fail_on = format!("-I OUTPUT 1 -p tcp {owner} -d ::1/128");
+    let tcp = format!("-p tcp {owner} ! -d ::1/128 -j REJECT");
+    let other = format!("! -p tcp {owner} ! -d ::1/128 -j DROP");
+    let dns = format!("-p udp {owner} --dport 53 -j RETURN");
+    for (flag, expected) in [("-v", vec![&tcp]), ("--strict", vec![&tcp, &other, &dns])] {
+        let mock = MockIptables::install_with_failure(UID_TEST, &fail_on);
+        let ap = Proc::spawn(
+            &bin(),
+            &[
+                &UID_TEST.to_string(),
+                &format!("127.0.0.1:{PROXY_PORT}"),
+                "-p",
+                &TPROXY_PORT.to_string(),
+                flag,
+            ],
+        );
+        // The listener is up before the rules are complete; wait for those.
+        let blocks = || -> Vec<String> {
+            mock.calls()
+                .into_iter()
+                .filter(|(cmd, args)| cmd == "ip6tables" && args.starts_with("-t filter -I"))
+                .map(|(_, args)| args)
+                .collect()
+        };
+        for _ in 0..50 {
+            if blocks().len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|rule| format!("-t filter -I OUTPUT 1 {rule}"))
+            .collect();
+        assert_eq!(blocks(), expected, "with {flag}");
+        ap.stop();
+    }
+}
+
+root_test!(test_root_random_port_end_to_end, {
+    let echo_h = echo_server(19999).await;
+    let (seen, proxy_h) = recording_proxy(PROXY_PORT, 19999).await;
+
+    // No -p: the kernel assigns the port, and the REDIRECT rule must follow.
+    let ap = Proc::spawn(
+        &bin(),
+        &[&UID_TEST.to_string(), &format!("127.0.0.1:{PROXY_PORT}")],
+    );
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        // Nothing listens on port 81, so this only works through the proxy.
+        out = run_as(UID_TEST, "echo HELLO | nc -w2 10.0.0.1 81".to_string())
+            .await
+            .stdout;
+        if !out.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(String::from_utf8_lossy(&out), "HELLO\n");
+    assert_eq!(*seen.lock().unwrap(), ["10.0.0.1:81"]);
+
+    ap.stop();
+    echo_h.abort();
+    proxy_h.abort();
+});
+
+root_test!(test_root_strict_blocks_udp_except_dns, {
+    let mut ips = vec!["10.0.0.1"];
+    if ipv6_available() {
+        add_dummy_ip("fd00::2");
+        ips.push("fd00::2");
+    }
+    let ap = Proc::spawn(
+        &bin(),
+        &[
+            &UID_TEST.to_string(),
+            &format!("127.0.0.1:{PROXY_PORT}"),
+            "-p",
+            &TPROXY_PORT.to_string(),
             "--strict",
         ],
     );
     assert!(wait_for_port(TPROXY_PORT).await, "atproxy did not start");
 
-    // The UDP DROP must live in the filter table — legacy iptables refuses
-    // DROP in nat ("The nat table is not intended for filtering").
-    let filter = Command::new("iptables")
-        .args(["-t", "filter", "-S", "OUTPUT"])
-        .output()
-        .unwrap();
-    let filter = String::from_utf8_lossy(&filter.stdout);
-    assert!(
-        filter.contains("-p udp")
-            && filter.contains("-j DROP")
-            && filter.contains(&UID_TEST.to_string()),
-        "strict UDP DROP should be in filter:\n{filter}"
-    );
-    let nat = Command::new("iptables")
-        .args(["-t", "nat", "-S", "OUTPUT"])
-        .output()
-        .unwrap();
-    let nat = String::from_utf8_lossy(&nat.stdout);
-    assert!(
-        nat.contains("--dport 53") && nat.contains("REDIRECT"),
-        "DNS REDIRECT should stay in nat:\n{nat}"
-    );
-
-    // DNS survives the lockdown: REDIRECT (nat) runs before the filter DROP
-    // and redirected queries arrive there as loopback, hitting the RETURN.
-    let mut resp = Vec::new();
-    for _ in 0..20 {
-        resp = run_as(UID_TEST, dns_query_cmd("strict.test", 1))
-            .await
-            .stdout;
-        if resp.len() >= 12 {
-            break;
+    for ip in ips {
+        for (port, passes) in [(53, true), (4433, false)] {
+            let sink = tokio::net::UdpSocket::bind((ip, port)).await.unwrap();
+            run_as(UID_TEST, format!("echo PING | nc -u -w1 {ip} {port}")).await;
+            // recv, not try_recv: tokio has to poll readiness first.
+            let received =
+                tokio::time::timeout(Duration::from_millis(300), sink.recv(&mut [0; 16])).await;
+            assert_eq!(received.is_ok(), passes, "UDP to {ip} port {port}");
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(resp.len() >= 12, "DNS must survive --strict: {resp:?}");
-    assert_eq!(resp[3] & 0x0f, 0, "fake answer must be NOERROR");
-    assert_eq!(
-        &resp[resp.len() - 4..resp.len() - 2],
-        &[127, 1],
-        "fake range"
-    );
 
-    _ap.stop();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    ap.stop();
+    remove_dummy_ip("fd00::2");
 });
 
 root_test!(test_root_sigterm_graceful_shutdown, {
-    let (_, echo_h) = echo_server(19999).await;
-    let (_, proxy_h) = connect_proxy(PROXY_PORT).await;
+    let echo_h = echo_server(19999).await;
+    let (_, _, proxy_h) = connect_proxy(PROXY_PORT).await;
 
     let ap = Proc::spawn(
         &bin(),
@@ -1222,7 +874,7 @@ fn test_cli_proxy_bracketed_ipv6_accepted_until_root() {
     );
     // Should NOT reject on proxy parsing — only fail at the root check.
     assert!(
-        !combined.contains("proxy must be an IPv4 or IPv6 literal"),
+        !combined.contains("bad proxy address"),
         "bracketed IPv6 proxy should parse, output: {combined}"
     );
     assert!(
@@ -1336,8 +988,8 @@ root_test!(test_root_exclude_bypasses_proxy, {
 
     // Echo server bound to 0.0.0.0 so it accepts connections arriving via
     // the dummy IP on lo.
-    let (_, echo_h) = echo_server_any(29998).await;
-    let (_, proxy_count, proxy_h) = connect_proxy_counted(PROXY_PORT).await;
+    let echo_h = echo_server(29998).await;
+    let (_, proxy_count, proxy_h) = connect_proxy(PROXY_PORT).await;
 
     let _ap = Proc::spawn(
         &bin(),
@@ -1389,8 +1041,8 @@ root_test!(test_root_exclude_bypasses_proxy, {
 root_test!(test_root_exclude_does_not_break_proxy_path, {
     add_dummy_ip("10.0.0.5");
 
-    let (_, echo_h) = echo_server_any(29997).await;
-    let (_, proxy_count, proxy_h) = connect_proxy_counted(PROXY_PORT).await;
+    let echo_h = echo_server(29997).await;
+    let (_, proxy_count, proxy_h) = connect_proxy(PROXY_PORT).await;
 
     let _ap = Proc::spawn(
         &bin(),
