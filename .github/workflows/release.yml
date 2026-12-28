@@ -111,18 +111,18 @@ jobs:
         id: notes
         run: |
           TAG=${GITHUB_REF#refs/tags/}
-          PREV=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          if [ -n "$PREV" ]; then
-            LOG=$(git log "${PREV}..HEAD" --pretty=format:"- %s (%h)")
-          else
-            LOG=$(git log --pretty=format:"- %s (%h)" -20)
+          # The CHANGELOG.md section of this tag, without its heading.
+          NOTES=$(awk -v tag="$TAG" '/^## /{on=($2==tag);next} on' CHANGELOG.md)
+          if [ -z "$NOTES" ]; then
+            echo "::error::CHANGELOG.md has no section for $TAG"
+            exit 1
           fi
           {
             echo "tag=$TAG"
             echo "notes<<EOF"
             echo "## What's Changed"
             echo ""
-            echo "$LOG"
+            echo "$NOTES"
             echo ""
             echo "## Assets"
             echo ""
