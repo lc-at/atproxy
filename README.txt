@@ -22,9 +22,11 @@ Build
 
 Testing
   cargo test --locked --all-targets -- --test-threads=1
-  Tests that need root skip otherwise; to run them in a container:
-    docker build -t atproxy-tests .
-    docker run --rm --cap-add=NET_ADMIN atproxy-tests
+  Tests that need root skip otherwise; to run them in a container
+  (docker works too):
+    sudo modprobe -a xt_owner xt_REDIRECT nft_compat nft_chain_nat
+    podman build -t atproxy-tests .
+    podman run --rm --cap-add=NET_ADMIN atproxy-tests
 
 License: MIT
 

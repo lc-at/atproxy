@@ -199,7 +199,7 @@ fn test_mock_iptables_infrastructure() {
 #[test]
 fn test_clean_covers_ipv6() {
     if !ipv6_available() {
-        eprintln!("skipping: IPv6 unavailable");
+        skip("IPv6 unavailable");
         return;
     }
     let mock = MockIptables::install(UID_TEST);
@@ -271,9 +271,19 @@ fn test_clean_reports_failures() {
     );
 }
 
+/// Report a test that cannot run here. With `REQUIRE_ROOT_TESTS` set (CI, test
+/// container) that is a failure, so that a run cannot pass by testing nothing.
+fn skip(reason: &str) {
+    assert!(
+        std::env::var_os("REQUIRE_ROOT_TESTS").is_none(),
+        "test skipped: {reason}"
+    );
+    eprintln!("skipping: {reason}");
+}
+
 fn skip_unless_root() -> bool {
     if !is_root() {
-        eprintln!("skipping: requires root (iptables + SO_ORIGINAL_DST)");
+        skip("requires root (iptables + SO_ORIGINAL_DST)");
         false
     } else {
         true
@@ -327,7 +337,7 @@ macro_rules! root_test {
                 return;
             }
             if !iptables_usable() {
-                eprintln!("skipping: kernel lacks iptables nat/owner/REDIRECT support here");
+                skip("kernel lacks iptables nat/owner/REDIRECT support here");
                 return;
             }
             let _guard = RootTestGuard::new();
@@ -585,7 +595,7 @@ async fn recording_proxy(
 
 root_test!(test_root_ipv6_traffic_relay, {
     if !ip6_nat_available() || !ipv6_available() {
-        eprintln!("skipping: IPv6 NAT/stack unavailable");
+        skip("IPv6 NAT/stack unavailable");
         return;
     }
     add_dummy_ip("fd00::1");
@@ -622,7 +632,7 @@ async fn test_root_ipv6_without_nat_is_blocked() {
         return;
     }
     if !ipv6_available() {
-        eprintln!("skipping: IPv6 unavailable");
+        skip("IPv6 unavailable");
         return;
     }
     let owner = format!("-m owner --uid-owner {UID_TEST}");

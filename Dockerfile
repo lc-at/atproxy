@@ -3,6 +3,10 @@
 #
 #   docker build -t atproxy-tests .
 #   docker run --rm --cap-add=NET_ADMIN atproxy-tests
+#
+# Rootless podman works too, but cannot load kernel modules. Do that first:
+#
+#   sudo modprobe -a xt_owner xt_REDIRECT nft_compat nft_chain_nat
 FROM rust:1.95-slim-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* build.rs ./
@@ -31,4 +35,6 @@ COPY --from=builder /build/integration-test ./integration-test
 # The test binary's compile-time CARGO_BIN_EXE path points at the builder
 # tree; tell it where the real binary lives.
 ENV ATPROXY_BIN=/opt/atproxy/atproxy
+# Fail instead of skipping when the kernel lacks something.
+ENV REQUIRE_ROOT_TESTS=1
 ENTRYPOINT ["./integration-test", "--test-threads=1"]
