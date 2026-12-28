@@ -82,9 +82,9 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let proxy = cli
         .proxy
         .as_deref()
-        .ok_or("missing required argument: PROXY ([USER:PASS@]IP:PORT)")?;
+        .ok_or("missing required argument: PROXY ([USER:PASS@]HOST:PORT)")?;
     let auth = std::env::var("ATPROXY_AUTH").ok();
-    let upstream = Upstream::parse(proxy, auth.as_deref())?;
+    let upstream = Upstream::parse(proxy, auth.as_deref()).await?;
     let excludes = ExcludeList::from_strs(cli.exclude.iter().map(String::as_str))
         .map_err(|e| format!("invalid --exclude entry: {e}"))?;
 

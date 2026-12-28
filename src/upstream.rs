@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! The upstream HTTP proxy: address, credentials and CONNECT handshake.
 
+use std::fmt::Display;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
+use tracing::info;
 
 /// Bounds the whole CONNECT exchange, so that a proxy which accepts the TCP
 /// connection but never answers cannot hang the relay task.
@@ -24,29 +26,26 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    /// Parse `[USER:PASS@]IP:PORT` (IPv6 in brackets). `default_auth`
+    /// Parse `[USER:PASS@]HOST:PORT` (IPv6 in brackets). `default_auth`
     /// (`USER:PASS`) applies when `s` carries no credentials.
     ///
-    /// Hostnames are rejected on purpose: the resolver is unreliable for musl
-    /// binaries on Android, and a wrong address is worse than failing fast.
-    /// Error messages never contain the credentials.
-    pub fn parse(s: &str, default_auth: Option<&str>) -> Result<Self, String> {
+    /// A hostname is resolved once, here. Error messages never contain the
+    /// credentials.
+    pub async fn parse(s: &str, default_auth: Option<&str>) -> Result<Self, String> {
         // Passwords may contain '@', addresses cannot.
         let (auth, addr) = match s.rsplit_once('@') {
             Some((auth, addr)) => (Some(auth), addr),
             None => (default_auth, s),
         };
-        let addr: SocketAddr = addr.parse().map_err(|_| {
-            format!(
-                "bad proxy address {addr:?}: expected an IP literal with port, \
-                 like 1.2.3.4:8080 or [::1]:8080 (hostnames are not resolved)"
-            )
-        })?;
-        if addr.port() == 0 {
-            return Err("bad proxy address: port must not be 0".into());
-        }
         if auth.is_some_and(|a| !a.contains(':')) {
             return Err("bad proxy credentials: expected USER:PASS".into());
+        }
+        let addr = match addr.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => resolve_hostname(addr).await?,
+        };
+        if addr.port() == 0 {
+            return Err("bad proxy address: port must not be 0".into());
         }
         Ok(Self {
             addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
@@ -109,7 +108,7 @@ impl Upstream {
             code => {
                 let hint = match code {
                     Some(407) if self.has_auth() => " (credentials rejected)",
-                    Some(407) => " (proxy requires credentials: USER:PASS@IP:PORT)",
+                    Some(407) => " (proxy requires credentials: USER:PASS@HOST:PORT)",
                     _ => "",
                 };
                 Err(io::Error::new(
@@ -122,6 +121,35 @@ impl Upstream {
             }
         }
     }
+}
+
+/// Resolve `HOST:PORT` with the system resolver.
+async fn resolve_hostname(s: &str) -> Result<SocketAddr, String> {
+    let (host, port) = s
+        .rsplit_once(':')
+        // A colon in the host means IPv6 without brackets, which is ambiguous.
+        .filter(|(host, _)| !host.is_empty() && !host.contains(':'))
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .ok_or_else(|| {
+            format!(
+                "bad proxy address {s:?}: expected HOST:PORT, \
+                 like 1.2.3.4:8080, [::1]:8080 or proxy.example:8080"
+            )
+        })?;
+    // musl reads /etc/resolv.conf, which Android does not have.
+    let fail = |e: &dyn Display| {
+        format!("cannot resolve proxy hostname {host:?}: {e} (on Android, use its IP address)")
+    };
+    let addrs = lookup_host((host, port)).await.map_err(|e| fail(&e))?;
+    let addr = prefer_ipv4(addrs).ok_or_else(|| fail(&"no addresses found"))?;
+    info!(host, ip = %addr.ip(), "resolved proxy hostname");
+    Ok(addr)
+}
+
+/// The first IPv4 address, or else the first one: proxies often listen on
+/// IPv4 only, even if their name (say, `localhost`) also has an IPv6 address.
+fn prefer_ipv4(addrs: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    addrs.min_by_key(SocketAddr::is_ipv6)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -166,17 +194,38 @@ mod tests {
 
     // ---------- Upstream::parse ----------
 
-    #[test]
-    fn parse_address() {
-        let up = Upstream::parse("192.168.1.1:8080", None).unwrap();
+    #[tokio::test]
+    async fn parse_address() {
+        let up = Upstream::parse("192.168.1.1:8080", None).await.unwrap();
         assert_eq!(up.addr, "192.168.1.1:8080".parse().unwrap());
         assert!(!up.has_auth());
-        let up = Upstream::parse("[::1]:8080", None).unwrap();
+        let up = Upstream::parse("[::1]:8080", None).await.unwrap();
         assert_eq!(up.addr, "[::1]:8080".parse().unwrap());
     }
 
+    #[tokio::test]
+    async fn parse_resolves_hostname() {
+        let up = Upstream::parse("u:p@localhost:8080", None).await.unwrap();
+        assert!(up.addr.ip().is_loopback());
+        assert_eq!(up.addr.port(), 8080);
+        assert!(up.has_auth());
+    }
+
     #[test]
-    fn parse_rejects_bad_addresses() {
+    fn prefer_ipv4_keeps_resolver_order() {
+        let pick = |addrs: &[&str]| {
+            prefer_ipv4(addrs.iter().map(|a| a.parse().unwrap())).map(|a| a.to_string())
+        };
+        assert_eq!(
+            pick(&["[::1]:80", "1.1.1.1:80", "2.2.2.2:80"]).as_deref(),
+            Some("1.1.1.1:80")
+        );
+        assert_eq!(pick(&["[::1]:80", "[::2]:80"]).as_deref(), Some("[::1]:80"));
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn parse_rejects_bad_addresses() {
         for bad in [
             "bad",
             ":8080",
@@ -184,38 +233,48 @@ mod tests {
             "1.2.3.4:",
             "1.2.3.4:0",
             "1.2.3.4:999999",
-            "proxy.example.com:8080",
+            "localhost",
+            "localhost:0",
+            "localhost:http",
+            "::1:8080",
         ] {
-            assert!(Upstream::parse(bad, None).is_err(), "should reject {bad:?}");
+            let result = Upstream::parse(bad, None).await;
+            assert!(result.is_err(), "should reject {bad:?}");
         }
     }
 
-    #[test]
-    fn parse_credentials() {
-        let auth = |s, default| Upstream::parse(s, default).unwrap().authorization;
+    #[tokio::test]
+    async fn parse_credentials() {
+        let auth = async |s, default| Upstream::parse(s, default).await.unwrap().authorization;
         assert_eq!(
-            auth("Aladdin:open sesame@1.2.3.4:80", None).as_deref(),
+            auth("Aladdin:open sesame@1.2.3.4:80", None)
+                .await
+                .as_deref(),
             Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
         );
         assert_eq!(
-            auth("u:p@ss@1.2.3.4:80", None),
+            auth("u:p@ss@1.2.3.4:80", None).await,
             Some(format!("Basic {}", base64(b"u:p@ss")))
         );
         // Inline credentials win over the default.
         assert_eq!(
-            auth("1.2.3.4:80", Some("a:b")),
+            auth("1.2.3.4:80", Some("a:b")).await,
             Some(format!("Basic {}", base64(b"a:b")))
         );
         assert_eq!(
-            auth("u:p@1.2.3.4:80", Some("a:b")),
+            auth("u:p@1.2.3.4:80", Some("a:b")).await,
             Some(format!("Basic {}", base64(b"u:p")))
         );
     }
 
-    #[test]
-    fn parse_errors_do_not_leak_credentials() {
-        for bad in ["user:hunter2@host:80", "hunter2@1.2.3.4:80"] {
-            let err = Upstream::parse(bad, None).err().unwrap();
+    #[tokio::test]
+    async fn parse_errors_do_not_leak_credentials() {
+        for bad in [
+            "user:hunter2@host",
+            "user:hunter2@host.invalid:80",
+            "hunter2@1.2.3.4:80",
+        ] {
+            let err = Upstream::parse(bad, None).await.err().unwrap();
             assert!(!err.contains("hunter2"), "got: {err}");
         }
     }
@@ -254,7 +313,7 @@ mod tests {
             sock.write_all(response).await.unwrap();
             String::from_utf8(request).unwrap()
         });
-        let upstream = Upstream::parse(&addr, auth).unwrap();
+        let upstream = Upstream::parse(&addr, auth).await.unwrap();
         let mut stream = TcpStream::connect(upstream.addr).await.unwrap();
         let result = upstream.handshake(&mut stream, "example.com:443").await;
         (result, proxy.await.unwrap())

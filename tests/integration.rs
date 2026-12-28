@@ -462,7 +462,8 @@ root_test!(test_root_e2e_traffic_relay, {
         &bin(),
         &[
             &UID_TEST.to_string(),
-            &format!("127.0.0.1:{PROXY_PORT}"),
+            // A hostname, to cover resolving it as well.
+            &format!("localhost:{PROXY_PORT}"),
             "-p",
             &TPROXY_PORT.to_string(),
             "-v",
@@ -893,23 +894,33 @@ fn test_cli_proxy_bracketed_ipv6_accepted_until_root() {
     );
 }
 
-/// A bare hostname should be rejected with a clear error before any iptables
-/// work happens. Regression: ensures DNS resolution stays disabled.
+/// Hostnames are resolved at startup, as in v1.1.1.
 #[test]
-fn test_cli_proxy_hostname_rejected() {
+fn test_cli_proxy_hostname_accepted_until_root() {
+    if skip_when_root() {
+        return;
+    }
     let output = Command::new(bin())
-        .args([&UID_TEST.to_string(), "proxy.example.com:8080"])
+        .args([&UID_TEST.to_string(), &format!("localhost:{PROXY_PORT}")])
         .output()
         .unwrap();
     // tracing_subscriber writes to stdout by default.
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("root required"), "output: {stdout}");
+}
+
+/// An unresolvable hostname fails with a clear error, before the root check
+/// and any iptables work.
+#[test]
+fn test_cli_proxy_hostname_unresolvable() {
+    let output = Command::new(bin())
+        .args([&UID_TEST.to_string(), "proxy.invalid:8080"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        combined.contains("literal") || combined.contains("hostname"),
-        "hostname should be rejected with a clear error, output: {combined}"
+        stdout.contains("cannot resolve proxy hostname"),
+        "output: {stdout}"
     );
     assert!(!output.status.success());
 }

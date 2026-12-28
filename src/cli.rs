@@ -13,9 +13,10 @@ pub struct Cli {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
-    /// Upstream HTTP proxy: `[USER:PASS@]IP:PORT`.
+    /// Upstream HTTP proxy: `[USER:PASS@]HOST:PORT`.
     ///
-    /// IPv6 needs brackets (`[::1]:8080`). Hostnames are not resolved.
+    /// IPv6 needs brackets (`[::1]:8080`). A hostname is resolved once, at
+    /// startup; this rarely works on Android, so use an IP address there.
     /// Credentials are sent as HTTP Basic auth, verbatim (no percent-encoding);
     /// set the environment variable `ATPROXY_AUTH=USER:PASS` instead to keep
     /// them out of the process list.
